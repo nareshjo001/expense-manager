@@ -1,16 +1,5 @@
-// OPS-002-T03 -- backend/scripts/backup/encryption.js: openssl-backed
-// encrypt/decrypt with an HMAC-SHA256 encrypt-then-MAC integrity layer.
-//
-// TIER 1 (real execution): every test in this file actually shells out
-// to the real `openssl` binary on this host (child_process, no mocking)
-// and performs a real encrypt/decrypt round trip on a real temp file.
-// This is genuine, not simulated, verification -- see the file header
-// of backend/scripts/backup/encryption.js for why AES-256-GCM
-// (originally suggested by the task spec) was replaced with AES-256-CBC
-// + HMAC-SHA256: `openssl enc -aes-256-gcm` was tried first and fails
-// immediately on this host with "AEAD ciphers not supported" (a
-// long-standing limitation of the `openssl enc` subcommand itself, not
-// this specific openssl build).
+// OPS-002-T03 -- real archive files and encryption with HMAC-SHA256.
+// Windows uses Node crypto. Other hosts run the OpenSSL CLI.
 "use strict";
 
 const fs = require("fs");
@@ -76,7 +65,41 @@ describe("buildEncryptArgs / buildDecryptArgs (pure argv builders)", () => {
   });
 });
 
-describe("encryptFile / decryptFile round trip (TIER 1 -- real openssl subprocess)", () => {
+describe("encryptFile / decryptFile round trip (real encryption)", () => {
+  test("reads an independently generated OpenSSL-format archive", async () => {
+    // .NET AES-256-CBC, PBKDF2-SHA256 (100000), salt bytes 01 through 08.
+    const dir = makeTempDir();
+    const input = path.join(dir, "fixture.enc");
+    const output = path.join(dir, "fixture.dec");
+    fs.writeFileSync(input, "U2FsdGVkX18BAgMEBQYHCJqIWSsNPheq3BNK82gNl5x0gk61TNW9hhxWVb3nQRNR", "base64");
+    await decryptFile(input, output, VALID_KEY);
+    expect(fs.readFileSync(output, "utf8")).toBe("Balensia test archive");
+  });
+
+  test("uses fresh salts and restores a multi-chunk binary archive", async () => {
+    const dir = makeTempDir();
+    const input = path.join(dir, "large.bin");
+    const first = path.join(dir, "first.enc");
+    const second = path.join(dir, "second.enc");
+    const output = path.join(dir, "large.dec");
+    const bytes = require("crypto").randomBytes(256 * 1024 + 7);
+    fs.writeFileSync(input, bytes);
+    const { hmacHex } = await encryptFile(input, first, VALID_KEY);
+    await encryptFile(input, second, VALID_KEY);
+    const header = fs.readFileSync(first).subarray(0, 16);
+    expect(header.subarray(0, 8).toString("ascii")).toBe("Salted__");
+    expect(header.subarray(8)).not.toEqual(fs.readFileSync(second).subarray(8, 16));
+    await decryptFile(first, output, VALID_KEY, { expectedHmacHex: hmacHex });
+    expect(bytes.equals(fs.readFileSync(output))).toBe(true);
+  });
+
+  test("rejects an invalid archive header even without an expected HMAC", async () => {
+    const dir = makeTempDir();
+    const input = path.join(dir, "invalid.enc");
+    fs.writeFileSync(input, Buffer.alloc(32));
+    await expect(decryptFile(input, path.join(dir, "out"), VALID_KEY)).rejects.toThrow();
+  });
+
   test("decrypted output is byte-identical to the original input", async () => {
     const dir = makeTempDir();
     const inputPath = path.join(dir, "plain.txt");
@@ -111,7 +134,7 @@ describe("encryptFile / decryptFile round trip (TIER 1 -- real openssl subproces
     expect(ciphertext).not.toContain("STRING_MARKER_12345");
   });
 
-  test("decrypting with the wrong key is rejected by the HMAC check before openssl runs", async () => {
+  test("decrypting with the wrong key is rejected by the HMAC check before decryption", async () => {
     const dir = makeTempDir();
     const inputPath = path.join(dir, "plain.txt");
     const encryptedPath = path.join(dir, "plain.enc");
@@ -127,7 +150,7 @@ describe("encryptFile / decryptFile round trip (TIER 1 -- real openssl subproces
     expect(fs.existsSync(decryptedPath)).toBe(false);
   });
 
-  test("a tampered ciphertext is rejected by the HMAC check before openssl runs", async () => {
+  test("a tampered ciphertext is rejected by the HMAC check before decryption", async () => {
     const dir = makeTempDir();
     const inputPath = path.join(dir, "plain.txt");
     const encryptedPath = path.join(dir, "plain.enc");
@@ -143,6 +166,7 @@ describe("encryptFile / decryptFile round trip (TIER 1 -- real openssl subproces
     await expect(
       decryptFile(encryptedPath, decryptedPath, VALID_KEY, { expectedHmacHex: hmacHex })
     ).rejects.toThrow(IntegrityError);
+    expect(fs.existsSync(decryptedPath)).toBe(false);
   });
 
   test("omitting expectedHmacHex skips the integrity check (explicit opt-out)", async () => {

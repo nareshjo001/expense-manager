@@ -17,7 +17,7 @@ const upload = multer({
   fileFilter,
 
   limits: {
-    fileSize: 5 * 1024 * 1024, // 5MB
+    fileSize: 5 * 1024 * 1024 - 1, // Keep receipts strictly below 5 MiB.
     files: 1,
     fields: 0,
   },

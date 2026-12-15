@@ -3,6 +3,8 @@
 // OpenSSL-based encryption/decryption for backup archives.
 const crypto = require("crypto");
 const fs = require("fs");
+const { pipeline } = require("stream/promises");
+const pbkdf2 = require("util").promisify(crypto.pbkdf2);
 const { spawnProcess } = require("./processRunner");
 
 const CIPHER = "aes-256-cbc";
@@ -87,10 +89,65 @@ function buildDecryptArgs({ inputPath, outputPath }) {
   ];
 }
 
+// Windows hosts may disallow the openssl executable. Use Node's crypto
+// library there, preserving the existing "openssl enc -salt -pbkdf2" format.
+const MAGIC = Buffer.from("Salted__", "ascii");
+const SALT_BYTES = 8;
+const HEADER_BYTES = MAGIC.length + SALT_BYTES;
+
+async function archiveCipher(key, salt, create) {
+  // OpenSSL derives the AES-256 key and CBC IV together, in that order.
+  const material = await pbkdf2(key, salt, PBKDF2_ITERATIONS, 32 + 16, "sha256");
+  try {
+    return create(CIPHER, material.subarray(0, 32), material.subarray(32));
+  } finally {
+    material.fill(0);
+  }
+}
+
+async function encryptWithNode(inputPath, outputPath, key) {
+  const salt = crypto.randomBytes(SALT_BYTES);
+  const cipher = await archiveCipher(key, salt, crypto.createCipheriv);
+  await pipeline(
+    fs.createReadStream(inputPath),
+    cipher,
+    async function* prependHeader(chunks) {
+      yield Buffer.concat([MAGIC, salt]);
+      yield* chunks;
+    },
+    fs.createWriteStream(outputPath, { flags: "wx", mode: 0o600 })
+  );
+}
+
+async function decryptWithNode(inputPath, outputPath, key) {
+  const file = await fs.promises.open(inputPath, "r");
+  try {
+    const header = Buffer.alloc(HEADER_BYTES);
+    const { bytesRead } = await file.read(header, 0, HEADER_BYTES, 0);
+    const payloadSize = (await file.stat()).size - HEADER_BYTES;
+    if (bytesRead !== HEADER_BYTES || !header.subarray(0, MAGIC.length).equals(MAGIC) ||
+        payloadSize <= 0 || payloadSize % 16 !== 0) {
+      throw new IntegrityError("Invalid or incomplete encrypted backup archive.");
+    }
+    const decipher = await archiveCipher(key, header.subarray(MAGIC.length), crypto.createDecipheriv);
+    await pipeline(
+      file.createReadStream({ start: HEADER_BYTES }),
+      decipher,
+      fs.createWriteStream(outputPath, { flags: "wx", mode: 0o600 })
+    );
+  } finally {
+    await file.close();
+  }
+}
+
 // Encrypts inputPath -> outputPath, then computes an HMAC over the resulting ciphertext.
 async function encryptFile(inputPath, outputPath, key) {
   assertValidKey(key);
-  await spawnProcess("openssl", buildEncryptArgs({ inputPath, outputPath }), { stdin: key });
+  if (process.platform === "win32") {
+    await encryptWithNode(inputPath, outputPath, key);
+  } else {
+    await spawnProcess("openssl", buildEncryptArgs({ inputPath, outputPath }), { stdin: key });
+  }
   const hmacHex = await computeHmacHex(outputPath, key);
   return { hmacAlgorithm: HMAC_ALGORITHM, hmacHex };
 }
@@ -107,7 +164,11 @@ async function decryptFile(inputPath, outputPath, key, { expectedHmacHex } = {})
       );
     }
   }
-  await spawnProcess("openssl", buildDecryptArgs({ inputPath, outputPath }), { stdin: key });
+  if (process.platform === "win32") {
+    await decryptWithNode(inputPath, outputPath, key);
+  } else {
+    await spawnProcess("openssl", buildDecryptArgs({ inputPath, outputPath }), { stdin: key });
+  }
 }
 
 module.exports = {

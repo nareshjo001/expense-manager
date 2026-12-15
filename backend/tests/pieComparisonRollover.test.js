@@ -1,3 +1,4 @@
+process.env.APP_TIME_ZONE = "Asia/Kolkata";
 const { getcomparisonforpie } = require("../Controllers/PieChartControllers/getcomparisonforpie");
 const { getBudgetComparison } = require("../Services/ChartServices/chart.service");
 const { getCache, setCache } = require("../utils/expenseCache");
@@ -14,7 +15,7 @@ async function read(query = {}) {
 
 beforeEach(() => {
   jest.useFakeTimers();
-  jest.setSystemTime(new Date(2026, 11, 31, 23, 59));
+  jest.setSystemTime(new Date("2026-12-31T23:59:00+05:30"));
   const cache = new Map();
   getCache.mockImplementation(async key => cache.get(key));
   setCache.mockImplementation(async (key, data) => cache.set(key, data));
@@ -30,7 +31,7 @@ afterEach(() => {
   jest.clearAllMocks();
 });
 
-test("the device can reach January before the server without reusing December", async () => {
+test("the device can reach January before the application without reusing December", async () => {
   expect((await read()).data[1].total).toBe(200);
   expect((await read({ month: "2027-01" })).data).toEqual([
     { category: "Remaining", total: 725 }, { category: "Spent", total: 75 },
@@ -42,7 +43,7 @@ test("the device can reach January before the server without reusing December", 
   expect(getBudgetComparison).toHaveBeenCalledTimes(2);
 });
 
-test("legacy requests still follow server midnight", async () => {
+test("legacy requests still follow application midnight", async () => {
   expect((await read()).data[1].total).toBe(200);
   jest.advanceTimersByTime(60000);
   expect((await read()).data[1].total).toBe(75);
