@@ -1,8 +1,11 @@
+const { dayLabel } = require('../../utils/appCalendar');
+
 // Estimate how long the remaining balance lasts at the current spending pace.
 const getFinancialRunwayData = (
   totalIncome,
   totalExpenses,
-  trackedDays
+  trackedDays,
+  now = new Date()
 ) => {
   // Runway is undefined without a tracking window or any spending to project.
   if (
@@ -34,14 +37,14 @@ const getFinancialRunwayData = (
     currentBalance / averageDailyExpense
   );
 
-  const estimatedExhaustionDate = new Date();
-  estimatedExhaustionDate.setDate(
-    estimatedExhaustionDate.getDate() + runwayDays
-  );
+  // Use UTC only for arithmetic on the app's date label, independent of host time.
+  const estimatedExhaustionDate = new Date(dayLabel(now));
+  estimatedExhaustionDate.setUTCDate(estimatedExhaustionDate.getUTCDate() + runwayDays);
 
   const formattedDate = estimatedExhaustionDate.toLocaleDateString(
     "en-IN",
     {
+      timeZone: "UTC",
       day: "numeric",
       month: "short",
       year: "numeric",

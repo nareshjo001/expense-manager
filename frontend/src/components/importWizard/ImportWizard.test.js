@@ -1,27 +1,7 @@
-// IMP-001 -- CSV import wizard. Same hook-mocking convention as
-// ReceiptDetail.test.js -- mock every query/mutation hook directly and
-// drive each one's `mutate`/`onSuccess`/`onError` by hand, rather than
-// wiring up a real TanStack Query client.
 import React from "react";
 import { render, screen, fireEvent } from "@testing-library/react";
 import ImportWizard from "./ImportWizard";
 
-// react-router-dom isn't resolvable under this repo's Jest 27 CJS
-// resolution (its package.json `main` points at a file the installed
-// package doesn't ship) -- same `virtual: true` workaround
-// App.startup.test.js already uses for the same module, here just mocking
-// the one export ImportWizard.js actually uses (`Link`, rendered as a
-// plain anchor) instead of the whole router.
-jest.mock(
-  "react-router-dom",
-  () => {
-    const ReactLib = require("react");
-    return {
-      Link: ({ to, children, ...props }) => ReactLib.createElement("a", { href: to, ...props }, children),
-    };
-  },
-  { virtual: true }
-);
 import { useImportHeadersMutation } from "../../hooks/mutations/useImportHeadersMutation";
 import { useCreateImportSessionMutation } from "../../hooks/mutations/useCreateImportSessionMutation";
 import { useImportSessionQuery } from "../../hooks/queries/useImportSessionQuery";
@@ -33,6 +13,18 @@ import {
   importCommitSuccessToast,
   importCommitErrorToast,
 } from "../alertsEffects/toastMessages";
+
+// Jest cannot resolve the installed router exports.
+jest.mock(
+  "react-router-dom",
+  () => {
+    const ReactLib = require("react");
+    return {
+      Link: ({ to, children, ...props }) => ReactLib.createElement("a", { href: to, ...props }, children),
+    };
+  },
+  { virtual: true }
+);
 
 jest.mock("../../hooks/mutations/useImportHeadersMutation", () => ({
   useImportHeadersMutation: jest.fn(),
@@ -149,10 +141,6 @@ describe("ImportWizard -- mapping step", () => {
   });
 });
 
-// Drives the wizard from upload through to the preview step, then swaps in
-// the given rows as the session-detail query's data, same
-// "mock the hooks, don't wire up a real client" posture as the rest of
-// this file.
 function goToPreviewWithRows(rows) {
   const headersMutate = jest.fn((_payload, { onSuccess }) =>
     onSuccess({
@@ -184,7 +172,7 @@ function makeRow(overrides = {}) {
   return {
     rowIndex: 0,
     raw: ["2026-01-01", "10", "Store"],
-    mapped: { expenseName: "Store", expenseAmount: 10, expenseDate: "2026-01-01", expenseCategory: null },
+    mapped: { expenseName: "Store", expenseAmount: 10, expenseDate: "2026-01-01", expenseCategory: "Food" },
     validationErrors: [],
     duplicateCandidateExpenseId: null,
     suggestedCategory: null,
@@ -195,6 +183,31 @@ function makeRow(overrides = {}) {
 }
 
 describe("ImportWizard -- preview step", () => {
+  it("requires a category before Accept and sends the correction with the decision", () => {
+    const mutate = jest.fn();
+    useDecideImportRowMutation.mockReturnValue({ mutate, isPending: false });
+    goToPreviewWithRows([makeRow({ mapped: { ...makeRow().mapped, expenseCategory: null }, validationErrors: ["MISSING_CATEGORY"] })]);
+    const accept = screen.getByRole("button", { name: "Accept" });
+    expect(accept).toBeDisabled();
+    expect(screen.getByText("Enter a category before accepting this row.")).toBeInTheDocument();
+    fireEvent.change(screen.getByLabelText("Category for row 1"), { target: { value: "Travel" } });
+    expect(accept).toBeEnabled();
+    fireEvent.click(accept);
+    expect(mutate).toHaveBeenCalledWith(
+      { id: "sess1", rowIndex: 0, decision: "accept", category: "Travel" }, expect.anything()
+    );
+  });
+
+  it("shows the resolved suggestion and prevents committing an unsaved edit", () => {
+    goToPreviewWithRows([makeRow({ decision: "accept", resolvedCategory: "Food", suggestedCategory: "Food" })]);
+    const input = screen.getByLabelText("Category for row 1");
+    expect(input).toHaveValue("Food");
+    expect(screen.getByRole("button", { name: "Commit 1 row" })).toBeEnabled();
+    fireEvent.change(input, { target: { value: "Travel" } });
+    expect(screen.getByRole("button", { name: /commit/i })).toBeDisabled();
+    expect(screen.getByRole("button", { name: "Save category" })).toBeEnabled();
+  });
+
   it("renders validation errors, a duplicate badge and a suggestion chip per row", () => {
     const rows = [
       makeRow({ rowIndex: 0 }),
@@ -253,7 +266,7 @@ describe("ImportWizard -- preview step", () => {
     expect(commitBtn).toBeDisabled();
   });
 
-  it("counts only accepted, error-free rows toward the commit total", () => {
+  it("keeps Commit disabled until an accepted row with errors is corrected or skipped", () => {
     const rows = [
       makeRow({ rowIndex: 0, decision: "accept" }),
       makeRow({ rowIndex: 1, decision: "accept", validationErrors: ["INVALID_AMOUNT"] }),
@@ -263,7 +276,31 @@ describe("ImportWizard -- preview step", () => {
     goToPreviewWithRows(rows);
 
     const commitBtn = screen.getByRole("button", { name: /commit 1 row$/i });
-    expect(commitBtn).not.toBeDisabled();
+    expect(commitBtn).toBeDisabled();
+    expect(screen.getByText("1 accepted")).toBeInTheDocument();
+    expect(screen.getByText(/save your changes or skip/i)).toBeInTheDocument();
+  });
+
+  it("shows the correct count when a valid accepted row is mixed with pending and skipped rows", () => {
+    goToPreviewWithRows([
+      makeRow({ decision: "accept", mapped: { ...makeRow().mapped, expenseCategory: null }, suggestedCategory: "Food" }),
+      makeRow({ rowIndex: 1, decision: "skip" }),
+      makeRow({ rowIndex: 2, validationErrors: ["INVALID_DATE"] }),
+    ]);
+    expect(screen.getByText("1 accepted")).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Commit 1 row" })).toBeEnabled();
+  });
+
+  it("explains a skipped row in the completed import", () => {
+    const rows = [makeRow({ decision: "accept" }), makeRow({ rowIndex: 1, validationErrors: ["INVALID_DATE"] })];
+    const mutate = jest.fn((_id, { onSuccess }) => onSuccess({ success: true, data: {
+      committedCount: 1, skippedCount: 1, rows: [{ ...rows[0], committedExpenseId: "id" }, rows[1]],
+    } }));
+    useCommitImportSessionMutation.mockReturnValue({ mutate, isPending: false });
+    goToPreviewWithRows(rows);
+    fireEvent.click(screen.getByRole("button", { name: "Commit 1 row" }));
+    expect(screen.getByText("Row 2 · Invalid date")).toBeInTheDocument();
+    expect(screen.queryByText(/Row 1 ·/)).not.toBeInTheDocument();
   });
 
   it("moves to the done step and shows the committed/skipped counts on a successful commit", () => {

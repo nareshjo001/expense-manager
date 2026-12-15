@@ -93,24 +93,30 @@ def test_legacy_restart_with_no_manifest(real_bundle_env):
     assert json.loads(out)["version"] == "legacy-fixed"
 
 
-def test_manifest_backed_restart_loads_the_activated_bundle(real_bundle_env):
-    import joblib
-    model_root, legacy_dir, model, vec, enc = real_bundle_env
+def test_manifest_backed_restart_loads_the_activated_bundle(real_bundle_env, monkeypatch):
+    from training import model_bundle
 
-    setup_code = (
-        "import training.model_bundle as model_bundle\n"
-        "meta = model_bundle.build_metadata(run_id='r1', model_version='model-r1', "
-        "dataset_snapshot_path='/tmp/x', dataset_hash='h', row_counts={'total': 30}, "
-        "model_type='RandomForestClassifier', vectorizer_type='TfidfVectorizer', "
-        "encoder_classes=list(__import__('sklearn.preprocessing', fromlist=['LabelEncoder']).LabelEncoder().fit(['Food','Transport','Groceries']).classes_), "
-        "metrics={'accuracy': 0.9})\n"
+    model_root, legacy_dir, model, vec, enc = real_bundle_env
+    monkeypatch.setattr(model_bundle, "MODELS_DIR", model_root)
+    metadata = model_bundle.build_metadata(
+        run_id="r1", model_version="model-r1", dataset_snapshot_path="synthetic",
+        dataset_hash="h", row_counts={"total": 30}, model_type=type(model).__name__,
+        vectorizer_type=type(vec).__name__, encoder_classes=enc.classes_,
+        metrics={"accuracy": 0.9},
     )
+    path = model_bundle.write_bundle("model-r1", model, vec, enc, metadata)
+    model_bundle.write_manifest(model_bundle.build_manifest(
+        model_version="model-r1", run_id="r1", artifact_path=path, dataset_hash="h",
+        previous_model_version=model_bundle.LEGACY_VERSION, generation=1,
+    ))
+
     out = _run_in_subprocess(
         model_root, legacy_dir,
         "mgr = pm.PredictorManager(); mgr.initialize(); "
-        "print(json.dumps({'version': mgr.current_snapshot().modelVersion}))",
+        "snap = mgr.current_snapshot(); "
+        "print(json.dumps([snap.modelVersion, snap.runId, snap.manifestGeneration, snap.datasetHash]))",
     )
-    assert json.loads(out)["version"] == "legacy-fixed"  # no manifest published yet
+    assert json.loads(out) == ["model-r1", "r1", 1, "h"]
 
 
 def test_corrupt_manifest_falls_back_without_sys_exit(real_bundle_env, tmp_path):

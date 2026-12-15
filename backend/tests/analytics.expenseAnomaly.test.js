@@ -1,5 +1,6 @@
-// Phase 1 (V1): isolated characterization of the pure, deterministic expenseAnomalyAnalyzer.analyze() contract. Exercises ONLY expenseAnomalyAnalyzer.js (and indirectly scores/expenseAnomalyRules.js) -- never touches MongoDB, Redis, the ML service, the network, the filesystem (beyond one static source-text check below), or SIA. No jest.mock/doMock anywhere -- the analyzer takes plain JS values in and out, so there is nothing to mock.
 "use strict";
+
+process.env.APP_TIME_ZONE = Intl.DateTimeFormat().resolvedOptions().timeZone;
 
 const fs = require("fs");
 const path = require("path");
@@ -7,11 +8,10 @@ const path = require("path");
 const { analyze } = require("../analytics/analyzers/expenseAnomalyAnalyzer");
 const { anomaly: RULES } = require("../analytics/analyzers/scores/expenseAnomalyRules");
 
-// Analysis month: August 2026, local time -- matches this repository's own
 const CURRENT_MONTH_START = new Date(2026, 7, 1);
 const CURRENT_MONTH_MID = new Date(2026, 7, 15);
-const BASELINE_START = new Date(2025, 7, 1); // exactly 12 months before CURRENT_MONTH_START
-const SAFE_BASELINE_DATE = new Date(2025, 9, 15); // comfortably inside the 12-month window
+const BASELINE_START = new Date(2025, 7, 1);
+const SAFE_BASELINE_DATE = new Date(2025, 9, 15);
 
 const makeCandidate = (overrides = {}) => ({
   _id: "candidate-1",
@@ -22,8 +22,6 @@ const makeCandidate = (overrides = {}) => ({
   ...overrides,
 });
 
-// Builds N baseline (historical) records for one category, one amount per
-// record, all dated on the same safely-in-window date unless overridden.
 const makeBaselineRecords = (category, amounts, date = SAFE_BASELINE_DATE) =>
   amounts.map((amount, index) => ({
     _id: `${category}-baseline-${index}`,
@@ -33,14 +31,11 @@ const makeBaselineRecords = (category, amounts, date = SAFE_BASELINE_DATE) =>
     expenseName: `${category} baseline ${index}`,
   }));
 
-// A clean 10-record baseline with median=500, MAD=250 -- MAD is large
 const MODIFIED_Z_BASELINE_AMOUNTS = [50, 150, 250, 350, 450, 550, 650, 750, 850, 950];
 
-// A clean 10-record baseline with median=1000, MAD=30 -- MAD is small
 const AMOUNT_RATIO_BASELINE_AMOUNTS = [950, 960, 970, 980, 990, 1010, 1020, 1030, 1040, 1050];
 
-// A degenerate-MAD baseline (every record identical) -- exercises the
-// MEDIAN_RATIO fallback method.
+// Identical amounts force zero median absolute deviation.
 const MAD_ZERO_BASELINE_AMOUNTS = new Array(10).fill(500);
 
 describe("backend/analytics/analyzers/expenseAnomalyAnalyzer", () => {
@@ -94,15 +89,15 @@ describe("backend/analytics/analyzers/expenseAnomalyAnalyzer", () => {
         42,
         "not-an-expense",
         {},
-        makeCandidate({ _id: undefined }), // missing id
-        makeCandidate({ _id: "" }), // blank id
-        makeCandidate({ expenseCategory: "" }), // blank category
-        makeCandidate({ expenseCategory: null }), // non-string category
-        makeCandidate({ expenseAmount: "not-a-number" }), // non-finite amount
+        makeCandidate({ _id: undefined }),
+        makeCandidate({ _id: "" }),
+        makeCandidate({ expenseCategory: "" }),
+        makeCandidate({ expenseCategory: null }),
+        makeCandidate({ expenseAmount: "not-a-number" }),
         makeCandidate({ expenseAmount: NaN }),
-        makeCandidate({ expenseDate: "not-a-date" }), // malformed date
+        makeCandidate({ expenseDate: "not-a-date" }),
         makeCandidate({ expenseDate: undefined }),
-        makeCandidate({ _id: "valid-candidate", expenseAmount: 600 }), // the only genuinely valid one
+        makeCandidate({ _id: "valid-candidate", expenseAmount: 600 }),
       ];
 
       const result = analyze({
@@ -118,8 +113,8 @@ describe("backend/analytics/analyzers/expenseAnomalyAnalyzer", () => {
 
     it("excludes expenses outside the analysis month even when present in currentMonthExpenses", () => {
       const currentMonthExpenses = [
-        makeCandidate({ _id: "too-early", expenseDate: new Date(2026, 6, 31) }), // July 31, 2026
-        makeCandidate({ _id: "too-late", expenseDate: new Date(2026, 8, 1) }), // Sep 1, 2026
+        makeCandidate({ _id: "too-early", expenseDate: new Date(2026, 6, 31) }),
+        makeCandidate({ _id: "too-late", expenseDate: new Date(2026, 8, 1) }),
         makeCandidate({ _id: "in-month", expenseDate: CURRENT_MONTH_MID }),
       ];
 
@@ -156,7 +151,7 @@ describe("backend/analytics/analyzers/expenseAnomalyAnalyzer", () => {
       expect(recentExpensePool).toHaveLength(10);
 
       const result = analyze({
-        currentMonthExpenses: [makeCandidate({ expenseAmount: 600 })], // not extreme enough to flag
+        currentMonthExpenses: [makeCandidate({ expenseAmount: 600 })],
         recentExpensePool,
         currentMonthStart: CURRENT_MONTH_START,
       });
@@ -165,14 +160,13 @@ describe("backend/analytics/analyzers/expenseAnomalyAnalyzer", () => {
       expect(result.reasonCode).toBeNull();
       expect(result.eligibleCategoryCount).toBe(1);
       expect(result.insufficientHistoryCategoryCount).toBe(0);
-      expect(result.flaggedCount).toBe(0); // hasData:true even though nothing was flagged
+      expect(result.flaggedCount).toBe(0);
     });
 
-    // Rewritten for the category-normalization fix: case/whitespace/alias
     it("does not fall back to an unrelated canonical category's baseline -- 'Food' stays below the minimum even with plentiful 'Rent' history in the same pool", () => {
       const recentExpensePool = [
-        ...makeBaselineRecords("Food", [500, 510, 490]), // only 3 -- below minBaselineSampleSize (10)
-        ...makeBaselineRecords("Rent", MODIFIED_Z_BASELINE_AMOUNTS), // 10 -- plenty, but a different category
+        ...makeBaselineRecords("Food", [500, 510, 490]),
+        ...makeBaselineRecords("Rent", MODIFIED_Z_BASELINE_AMOUNTS),
       ];
 
       const result = analyze({
@@ -189,8 +183,7 @@ describe("backend/analytics/analyzers/expenseAnomalyAnalyzer", () => {
     });
 
     it("never falls back to an overall-user baseline across categories", () => {
-      // Plenty of total historical records, but split across categories so
-      // no single category the candidate needs ever reaches ten.
+      // The sample threshold applies separately to each category.
       const recentExpensePool = [
         ...makeBaselineRecords("Travel", [100, 110, 120]),
         ...makeBaselineRecords("Shopping", [200, 210, 220]),
@@ -211,7 +204,7 @@ describe("backend/analytics/analyzers/expenseAnomalyAnalyzer", () => {
     it("when at least one candidate category has a valid baseline, hasData is true even if flaggedCount is zero", () => {
       const recentExpensePool = [
         ...makeBaselineRecords("Food", MODIFIED_Z_BASELINE_AMOUNTS),
-        ...makeBaselineRecords("Travel", [100, 110, 120]), // insufficient, irrelevant to the outcome
+        ...makeBaselineRecords("Travel", [100, 110, 120]),
       ];
 
       const result = analyze({
@@ -381,7 +374,7 @@ describe("backend/analytics/analyzers/expenseAnomalyAnalyzer", () => {
         _id: "food-current-month-in-pool",
         expenseCategory: "Food",
         expenseAmount: 500,
-        expenseDate: CURRENT_MONTH_MID, // same month as the candidate
+        expenseDate: CURRENT_MONTH_MID,
         expenseName: "should not count as baseline",
       };
 
@@ -401,7 +394,6 @@ describe("backend/analytics/analyzers/expenseAnomalyAnalyzer", () => {
         [500, 510, 490, 505, 495, 500, 500, 510, 490]
       );
       const candidate = makeCandidate({ _id: "self-contaminate", expenseAmount: 3500 });
-      // The exact same expense (same id, same category, same date) also
       const duplicateOfCandidateInPool = {
         _id: candidate._id,
         expenseCategory: candidate.expenseCategory,
@@ -416,8 +408,6 @@ describe("backend/analytics/analyzers/expenseAnomalyAnalyzer", () => {
         currentMonthStart: CURRENT_MONTH_START,
       });
 
-      // Still only 9 valid (pre-current-month) baseline records -- the
-      // duplicate is excluded by date, not by identity.
       expect(result.hasData).toBe(false);
       expect(result.reasonCode).toBe("NO_BASELINE_YET");
     });
@@ -447,7 +437,6 @@ describe("backend/analytics/analyzers/expenseAnomalyAnalyzer", () => {
   });
 
   describe("modified-z detection (MAD > 0)", () => {
-    // Baseline: median=500, MAD=250 -- amountRatio (>=2.0) is comfortably
     const recentExpensePool = makeBaselineRecords("Food", MODIFIED_Z_BASELINE_AMOUNTS);
 
     it("does not flag just below the modifiedZ threshold (amount 1797.25, z < 3.5)", () => {
@@ -474,7 +463,7 @@ describe("backend/analytics/analyzers/expenseAnomalyAnalyzer", () => {
 
     it("flags clearly above the modifiedZ threshold", () => {
       const result = analyze({
-        currentMonthExpenses: [makeCandidate({ expenseAmount: 1834.32 })], // z ~= 3.6
+        currentMonthExpenses: [makeCandidate({ expenseAmount: 1834.32 })],
         recentExpensePool,
         currentMonthStart: CURRENT_MONTH_START,
       });
@@ -484,11 +473,9 @@ describe("backend/analytics/analyzers/expenseAnomalyAnalyzer", () => {
     });
 
     it("requires BOTH modifiedZ >= 3.5 AND amountRatio >= 2.0 -- a high z with a low ratio is not flagged", () => {
-      // Small median, small MAD, so a modest absolute amount produces a
-      // large z-score while the ratio stays under 2.0.
       const tightBaseline = makeBaselineRecords("Subscriptions", [
         95, 96, 97, 98, 99, 101, 102, 103, 104, 105,
-      ]); // median=100, small MAD
+      ]);
 
       const result = analyze({
         currentMonthExpenses: [makeCandidate({ expenseCategory: "Subscriptions", expenseAmount: 150 })],
@@ -496,14 +483,12 @@ describe("backend/analytics/analyzers/expenseAnomalyAnalyzer", () => {
         currentMonthStart: CURRENT_MONTH_START,
       });
 
-      // ratio = 150/100 = 1.5, below the 2.0 floor -- must not flag no
-      // matter how large the z-score is.
       expect(result.flaggedCount).toBe(0);
     });
 
     it("does not produce a misleading flag for a normal, low-variance change", () => {
       const result = analyze({
-        currentMonthExpenses: [makeCandidate({ expenseAmount: 600 })], // modest increase over median 500
+        currentMonthExpenses: [makeCandidate({ expenseAmount: 600 })],
         recentExpensePool,
         currentMonthStart: CURRENT_MONTH_START,
       });
@@ -513,7 +498,7 @@ describe("backend/analytics/analyzers/expenseAnomalyAnalyzer", () => {
 
     it("does not flag a routine expense at the high end of an already-high-variance category", () => {
       const result = analyze({
-        currentMonthExpenses: [makeCandidate({ expenseAmount: 950 })], // the baseline's own historical max
+        currentMonthExpenses: [makeCandidate({ expenseAmount: 950 })],
         recentExpensePool,
         currentMonthStart: CURRENT_MONTH_START,
       });
@@ -537,8 +522,6 @@ describe("backend/analytics/analyzers/expenseAnomalyAnalyzer", () => {
   });
 
   describe("amountRatio boundary (isolated from modifiedZ)", () => {
-    // Baseline: median=1000, MAD=30 -- modifiedZ is already far past 3.5
-    // by the time amountRatio nears 2.0, isolating the ratio boundary.
     const recentExpensePool = makeBaselineRecords("Food", AMOUNT_RATIO_BASELINE_AMOUNTS);
 
     it("does not flag just below amountRatio 2.0", () => {
@@ -574,7 +557,7 @@ describe("backend/analytics/analyzers/expenseAnomalyAnalyzer", () => {
   });
 
   describe("MAD == 0 fallback (MEDIAN_RATIO method)", () => {
-    const recentExpensePool = makeBaselineRecords("Rent", MAD_ZERO_BASELINE_AMOUNTS); // median=500, MAD=0
+    const recentExpensePool = makeBaselineRecords("Rent", MAD_ZERO_BASELINE_AMOUNTS);
 
     it("does not flag just below the consistent amountRatio 2.0 floor", () => {
       const result = analyze({
@@ -612,15 +595,15 @@ describe("backend/analytics/analyzers/expenseAnomalyAnalyzer", () => {
   });
 
   describe("severity boundaries", () => {
-    const recentExpensePool = makeBaselineRecords("Rent", MAD_ZERO_BASELINE_AMOUNTS); // median=500, MAD=0
+    const recentExpensePool = makeBaselineRecords("Rent", MAD_ZERO_BASELINE_AMOUNTS);
 
     it.each([
-      [1000, "moderate"], // ratio=2.0 -> thresholdMultiple=1.0
-      [1495, "moderate"], // ratio=2.99 -> thresholdMultiple=1.495
-      [1500, "high"], // ratio=3.0 -> thresholdMultiple=1.5
-      [2495, "high"], // ratio=4.99 -> thresholdMultiple=2.495
-      [2500, "very_high"], // ratio=5.0 -> thresholdMultiple=2.5
-      [10000, "very_high"], // ratio=20.0 -> thresholdMultiple=5.0
+      [1000, "moderate"],
+      [1495, "moderate"],
+      [1500, "high"],
+      [2495, "high"],
+      [2500, "very_high"],
+      [10000, "very_high"],
     ])("amount %d produces severity %s", (amount, expectedSeverity) => {
       const result = analyze({
         currentMonthExpenses: [makeCandidate({ expenseCategory: "Rent", expenseAmount: amount })],
@@ -685,7 +668,6 @@ describe("backend/analytics/analyzers/expenseAnomalyAnalyzer", () => {
         ["excessAmount", "monthlyReferenceAmount", "monthlyReferenceSource", "percentage"].sort()
       );
 
-      // Explicitly forbidden by the frozen contract.
       expect(anomaly).not.toHaveProperty("userId");
       expect(anomaly).not.toHaveProperty("id");
       expect(anomaly).not.toHaveProperty("description");
@@ -756,12 +738,10 @@ describe("backend/analytics/analyzers/expenseAnomalyAnalyzer", () => {
   });
 
   describe("ordering and the ten-result cap", () => {
-    // Twelve distinct, all-flagged candidates in one eligible category, each
-    const recentExpensePool = makeBaselineRecords("Food", MAD_ZERO_BASELINE_AMOUNTS); // median=500, MAD=0
+    const recentExpensePool = makeBaselineRecords("Food", MAD_ZERO_BASELINE_AMOUNTS);
 
     const buildTwelveFlagged = () =>
       Array.from({ length: 12 }, (_, i) => {
-        // amount = 500 * (4 + i * 0.5) -> strictly increasing thresholdMultiple
         const amount = 500 * (4 + i * 0.5);
         return makeCandidate({
           _id: `flagged-${i}`,
@@ -782,8 +762,6 @@ describe("backend/analytics/analyzers/expenseAnomalyAnalyzer", () => {
       expect(result.displayedCount).toBe(10);
       expect(result.anomalies).toHaveLength(10);
 
-      // The two lowest-ratio candidates (flagged-0, flagged-1) must be
-      // excluded by the cap.
       const ids = result.anomalies.map((a) => a.expenseId);
       expect(ids).not.toContain("flagged-0");
       expect(ids).not.toContain("flagged-1");
@@ -795,9 +773,7 @@ describe("backend/analytics/analyzers/expenseAnomalyAnalyzer", () => {
     });
 
     it("breaks ties by amount descending, then expenseDate descending, then expenseId lexicographically", () => {
-      // Two candidates with an identical thresholdMultiple (same amount,
-      // same category/baseline) but different dates and ids.
-      const tiedAmount = 2500; // ratio = 5.0 for both
+      const tiedAmount = 2500;
       const currentMonthExpenses = [
         makeCandidate({
           _id: "z-later-date",
@@ -921,7 +897,6 @@ describe("backend/analytics/analyzers/expenseAnomalyAnalyzer", () => {
     });
   });
 
-  // Phase 1 remediation: coverage added for the accepted code-review
   describe("remediation: safe amount coercion", () => {
     it("skips a candidate whose amount is a Symbol instead of crashing (Number(Symbol) throws)", () => {
       const recentExpensePool = makeBaselineRecords("Food", MODIFIED_Z_BASELINE_AMOUNTS);
@@ -985,8 +960,6 @@ describe("backend/analytics/analyzers/expenseAnomalyAnalyzer", () => {
         expenseDate: SAFE_BASELINE_DATE,
         expenseName: "bad baseline amount",
       };
-      // Only 9 valid baseline records once the uncoercible one is excluded --
-      // below the sample-size gate, proving it was not silently counted.
       expect(goodBaseline).toHaveLength(9);
 
       const result = analyze({
@@ -1053,8 +1026,7 @@ describe("backend/analytics/analyzers/expenseAnomalyAnalyzer", () => {
         currentMonthStart: CURRENT_MONTH_START,
       });
 
-      // If coercion happened more than once, the id would either be
-      // "id-call-2"+ or the calls counter would exceed 1.
+      // Repeated coercion would produce a different identifier.
       expect(calls).toBe(1);
       expect(result.anomalies[0].expenseId).toBe("id-call-1");
     });
@@ -1076,7 +1048,6 @@ describe("backend/analytics/analyzers/expenseAnomalyAnalyzer", () => {
   });
 
   describe("remediation: prototype-pollution-shaped category names", () => {
-    // Updated for the shared normalizer's own prototype-pollution fix
     it.each([
       ["__proto__", "__proto__"],
       ["constructor", "Constructor"],
@@ -1096,7 +1067,6 @@ describe("backend/analytics/analyzers/expenseAnomalyAnalyzer", () => {
         expect(result.flaggedCount).toBe(1);
         expect(typeof result.anomalies[0].category).toBe("string");
         expect(result.anomalies[0].category).toBe(expectedCanonicalCategory);
-        // Confirms no leakage into/from Object.prototype internals: an
         expect(Object.prototype.toString.call({})).toBe("[object Object]");
       }
     );
@@ -1104,7 +1074,6 @@ describe("backend/analytics/analyzers/expenseAnomalyAnalyzer", () => {
     it("does not let a baseline in one reserved-word category leak into another", () => {
       const recentExpensePool = [
         ...makeBaselineRecords("__proto__", MODIFIED_Z_BASELINE_AMOUNTS),
-        // Only 3 records for "constructor" -- must remain insufficient.
         ...makeBaselineRecords("constructor", [100, 110, 120]),
       ];
 
@@ -1123,17 +1092,15 @@ describe("backend/analytics/analyzers/expenseAnomalyAnalyzer", () => {
 
   describe("remediation: sort order uses the unrounded thresholdMultiple, not the rounded public field", () => {
     it("orders two candidates from different categories correctly even though their public (rounded) thresholdMultiple values tie", () => {
-      // Category A: median=500 (MAD=0), amount=4001 -> raw thresholdMultiple
       const categoryA = "RemediationA";
       const amountA = 4001;
 
-      // Category B: median=100 (MAD=0), amount=800.5 -> raw thresholdMultiple
       const categoryB = "RemediationB";
       const amountB = 800.5;
 
       const recentExpensePool = [
-        ...makeBaselineRecords(categoryA, MAD_ZERO_BASELINE_AMOUNTS), // median 500
-        ...makeBaselineRecords(categoryB, new Array(10).fill(100)), // median 100
+        ...makeBaselineRecords(categoryA, MAD_ZERO_BASELINE_AMOUNTS),
+        ...makeBaselineRecords(categoryB, new Array(10).fill(100)),
       ];
 
       const currentMonthExpenses = [
@@ -1148,10 +1115,8 @@ describe("backend/analytics/analyzers/expenseAnomalyAnalyzer", () => {
       });
 
       expect(result.flaggedCount).toBe(2);
-      // Both display the same rounded public thresholdMultiple...
       expect(result.anomalies[0].detection.thresholdMultiple).toBe(4);
       expect(result.anomalies[1].detection.thresholdMultiple).toBe(4);
-      // ...but B (the true higher raw multiple) must be ranked first, ahead
       expect(result.anomalies.map((a) => a.expenseId)).toEqual(["candidate-b", "candidate-a"]);
     });
   });
@@ -1166,7 +1131,7 @@ describe("backend/analytics/analyzers/expenseAnomalyAnalyzer", () => {
         _id: "food-at-current-month-start",
         expenseCategory: "Food",
         expenseAmount: 500,
-        expenseDate: CURRENT_MONTH_START, // the exclusive upper bound of the baseline window
+        expenseDate: CURRENT_MONTH_START,
         expenseName: "at current month start",
       };
 
@@ -1176,8 +1141,6 @@ describe("backend/analytics/analyzers/expenseAnomalyAnalyzer", () => {
         currentMonthStart: CURRENT_MONTH_START,
       });
 
-      // Still only 9 valid baseline records -- the record at currentMonthStart
-      // itself must not count toward the baseline.
       expect(result.hasData).toBe(false);
       expect(result.reasonCode).toBe("NO_BASELINE_YET");
       expect(result.insufficientHistoryCategoryCount).toBe(1);
@@ -1194,7 +1157,6 @@ describe("backend/analytics/analyzers/expenseAnomalyAnalyzer", () => {
         expect(Object.isFrozen(tier)).toBe(true);
       }
 
-      // The module's root export object is frozen too.
       const rulesModule = require("../analytics/analyzers/scores/expenseAnomalyRules");
       expect(Object.isFrozen(rulesModule)).toBe(true);
     });
@@ -1206,22 +1168,17 @@ describe("backend/analytics/analyzers/expenseAnomalyAnalyzer", () => {
         currentMonthStart: CURRENT_MONTH_START,
       });
 
-      // Attempt to corrupt a frozen threshold and a frozen severity label.
       try {
         RULES.modifiedZ.threshold = 0;
       } catch {
-        // A frozen object throws in strict mode -- either outcome is fine,
-        // the mutation must not take effect either way.
       }
       try {
         RULES.severityTiers[0].label = "corrupted";
       } catch {
-        // ignore
       }
       try {
         RULES.maxAnomalies = 999;
       } catch {
-        // ignore
       }
 
       expect(RULES.modifiedZ.threshold).toBe(3.5);
@@ -1238,7 +1195,6 @@ describe("backend/analytics/analyzers/expenseAnomalyAnalyzer", () => {
     });
   });
 
-  // Category normalization fix: candidate and historical-baseline categories
   describe("category normalization (candidate + baseline)", () => {
     it("1. merges case-variant categories ('Food'/'food'/'FOOD') into one baseline", () => {
       const recentExpensePool = [
@@ -1297,7 +1253,6 @@ describe("backend/analytics/analyzers/expenseAnomalyAnalyzer", () => {
       const fragmentA = makeBaselineRecords("Food", [50, 150, 250, 350, 450]);
       const fragmentB = makeBaselineRecords("food", [550, 650, 750, 850, 950]);
 
-      // A lone 5-record fragment is genuinely insufficient on its own --
       const loneFragment = analyze({
         currentMonthExpenses: [makeCandidate({ expenseCategory: "Food", expenseAmount: 3500 })],
         recentExpensePool: fragmentA,
@@ -1334,11 +1289,11 @@ describe("backend/analytics/analyzers/expenseAnomalyAnalyzer", () => {
 
     it("6. both candidate-side and historical-side variants are independently normalized (mismatched casing on each side still merges)", () => {
       const recentExpensePool = [
-        ...makeBaselineRecords("FOOD", [50, 150, 250, 350, 450]), // historical side: all-caps
-        ...makeBaselineRecords("Food", [550, 650, 750, 850, 950]), // historical side: canonical
+        ...makeBaselineRecords("FOOD", [50, 150, 250, 350, 450]),
+        ...makeBaselineRecords("Food", [550, 650, 750, 850, 950]),
       ];
       const result = analyze({
-        currentMonthExpenses: [makeCandidate({ expenseCategory: "food", expenseAmount: 3500 })], // candidate side: lowercase
+        currentMonthExpenses: [makeCandidate({ expenseCategory: "food", expenseAmount: 3500 })],
         recentExpensePool,
         currentMonthStart: CURRENT_MONTH_START,
       });
@@ -1352,7 +1307,6 @@ describe("backend/analytics/analyzers/expenseAnomalyAnalyzer", () => {
         ...makeBaselineRecords("Food", MODIFIED_Z_BASELINE_AMOUNTS),
         ...makeBaselineRecords("Rent", MAD_ZERO_BASELINE_AMOUNTS),
       ];
-      // One candidate per category (categoryStats is only ever computed for
       const result = analyze({
         currentMonthExpenses: [
           makeCandidate({ _id: "food-candidate", expenseCategory: "food", expenseAmount: 3500 }),
@@ -1362,13 +1316,11 @@ describe("backend/analytics/analyzers/expenseAnomalyAnalyzer", () => {
         currentMonthStart: CURRENT_MONTH_START,
       });
 
-      // Both Food and Rent independently reach the baseline minimum --
-      // normalization never merges genuinely different canonical categories.
       expect(result.eligibleCategoryCount).toBe(2);
       expect(result.flaggedCount).toBe(2);
       const byCategory = Object.fromEntries(result.anomalies.map((a) => [a.category, a]));
-      expect(byCategory.Food.baseline.sampleCount).toBe(10); // not 20 -- Rent never leaks into Food's baseline
-      expect(byCategory.Rent.baseline.sampleCount).toBe(10); // not 20 -- Food never leaks into Rent's baseline
+      expect(byCategory.Food.baseline.sampleCount).toBe(10);
+      expect(byCategory.Rent.baseline.sampleCount).toBe(10);
     });
 
     it("8. already-canonical input produces the same result the analyzer produced before this fix", () => {
@@ -1379,7 +1331,6 @@ describe("backend/analytics/analyzers/expenseAnomalyAnalyzer", () => {
         currentMonthStart: CURRENT_MONTH_START,
       });
 
-      // Identical to the pre-existing "candidate eligibility"/output-contract
       expect(result.hasData).toBe(true);
       expect(result.flaggedCount).toBe(1);
       expect(result.anomalies[0].category).toBe("Food");
@@ -1388,7 +1339,6 @@ describe("backend/analytics/analyzers/expenseAnomalyAnalyzer", () => {
     });
 
     it("9. threshold boundary, MAD-zero fallback, severity, and flag/no-flag behaviour are unchanged when routed through normalization", () => {
-      // Reuses the exact MAD==0 fixture and boundary values from the
       const recentExpensePool = makeBaselineRecords("rent", MAD_ZERO_BASELINE_AMOUNTS);
 
       const atThreshold = analyze({

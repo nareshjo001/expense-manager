@@ -1,13 +1,13 @@
-// CAT-001-T05 -- post-submit "save this correction as a merchant rule?" prompt.
 import React from "react";
 import { render, screen, fireEvent, waitFor } from "@testing-library/react";
-import AddExpense from "./AddExpense";
+import { MemoryRouter } from "react-router-dom";
+import LandingPage from "../landingPage/LandingPage";
+import { linkReceipt } from "../../api/receiptsApi";
 import { useAddExpenseMutation } from "../../hooks/mutations/useAddExpenseMutation";
 import { useUpdateExpenseMutation } from "../../hooks/mutations/useUpdateExpenseMutation";
 import { useSaveMerchantRuleMutation } from "../../hooks/mutations/useSaveMerchantRuleMutation";
 import {
   expenseAddSuccessToast,
-  expenseAddErrorToast,
   merchantRuleSaveSuccessToast,
   merchantRuleSaveErrorToast,
 } from "../alertsEffects/toastMessages";
@@ -33,18 +33,31 @@ jest.mock("../../api/expenseApi", () => ({
   getExpenseEditData: jest.fn(),
 }));
 jest.mock("../../query/queryClient", () => ({
-  queryClient: { fetchQuery: jest.fn() },
+  queryClient: { fetchQuery: jest.fn(), invalidateQueries: jest.fn() },
 }));
 
-const mockNavigate = jest.fn();
-jest.mock(
-  "react-router-dom",
-  () => ({
-    useNavigate: () => mockNavigate,
-    useLocation: () => ({ state: null }),
-  }),
-  { virtual: true }
-);
+// Jest 27 cannot resolve the router's v7 DOM exports.
+jest.mock("react-router-dom", () => {
+  global.TextEncoder = require("util").TextEncoder;
+  return jest.requireActual("react-router");
+}, { virtual: true });
+jest.mock("../../api/receiptsApi", () => ({ linkReceipt: jest.fn() }));
+jest.mock("../../hooks/mutations/useDeleteExpenseMutation", () => ({
+  useDeleteExpenseMutation: () => ({ mutate: jest.fn() }),
+}));
+jest.mock("./budget/BudgetsPage", () => () => null);
+jest.mock("./AddIncome", () => () => null);
+jest.mock("../imports/Imports", () => ({
+  ThemeContext: require("react").createContext({ theme: "light-theme", toggleTheme: jest.fn() }),
+  Add: jest.requireActual("./Add").default,
+  ExpensesPage: () => <h1>Expense list</h1>,
+  ReceiptInbox: () => <h1>Receipt inbox</h1>,
+  MerchantRules: () => null,
+  RecurringPage: () => null,
+  NotificationPreferences: () => null,
+  SiaPreferences: () => null,
+  DataTransfer: () => null,
+}));
 
 beforeEach(() => {
   queryClient.fetchQuery.mockResolvedValue({ data: null });
@@ -63,8 +76,12 @@ afterEach(() => {
   delete global.fetch;
 });
 
-function renderAddExpense() {
-  return render(<AddExpense isEdit={{ enableEdit: false, expense_id: "" }} setIsEdit={jest.fn()} />);
+function renderAddExpense(state = null) {
+  return render(
+    <MemoryRouter initialEntries={[{ pathname: "/add", state }]}>
+      <LandingPage />
+    </MemoryRouter>
+  );
 }
 
 async function fillNameAndWaitForPrediction(name = "Starbucks Coffee") {
@@ -75,7 +92,7 @@ async function fillNameAndWaitForPrediction(name = "Starbucks Coffee") {
 function fillRemainingFieldsAndSubmit() {
   fireEvent.change(screen.getByLabelText(/amount spent/i), { target: { value: "10" } });
   fireEvent.change(screen.getByLabelText(/date spent/i), { target: { value: "2026-01-15" } });
-  fireEvent.submit(document.querySelector("form.add-expense"));
+  fireEvent.click(screen.getByText("Add Expense", { selector: 'button[type="submit"]' }));
 }
 
 describe("AddExpense -- save-rule prompt (CAT-001-T05)", () => {
@@ -97,9 +114,53 @@ describe("AddExpense -- save-rule prompt (CAT-001-T05)", () => {
     fireEvent.change(screen.getByLabelText(/category/i), { target: { value: "Entertainment" } });
     fillRemainingFieldsAndSubmit();
 
-    expect(await screen.findByText(/remember that/i)).toBeInTheDocument();
+    expect(await screen.findByText("Expense list")).toBeInTheDocument();
+    expect(screen.queryByLabelText(/name of the expense/i)).not.toBeInTheDocument();
+    expect(screen.getByRole("dialog", { name: /remember that/i })).toBeInTheDocument();
+    expect(expenseAddSuccessToast).toHaveBeenCalledTimes(1);
+    expect(mockSaveRuleMutate).not.toHaveBeenCalled();
     expect(screen.getByText("Starbucks Coffee")).toBeInTheDocument();
     expect(screen.getByText("Entertainment")).toBeInTheDocument();
+  });
+
+  it("keeps the correction through a receipt link retry without adding another expense", async () => {
+    mockAddMutate.mockImplementation((_payload, { onSuccess }) => onSuccess({ data: { _id: "saved" } }));
+    linkReceipt.mockRejectedValueOnce(new Error("lost reply")).mockResolvedValueOnce({ success: true });
+    renderAddExpense({ receiptData: { receiptId: "receipt-1", expenseName: "Scan" } });
+    await fillNameAndWaitForPrediction();
+    fireEvent.change(screen.getByLabelText(/category/i), { target: { value: "Entertainment" } });
+    fillRemainingFieldsAndSubmit();
+
+    const retry = await screen.findByRole("button", { name: /retry link/i });
+    expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
+    fireEvent.click(retry);
+    expect(await screen.findByText("Expense list")).toBeInTheDocument();
+    expect(screen.getByRole("dialog")).toHaveTextContent(/Starbucks Coffee.*Entertainment/);
+    expect(mockAddMutate).toHaveBeenCalledTimes(1);
+    expect(linkReceipt).toHaveBeenCalledTimes(2);
+  });
+
+  it("keeps the saved correction available when opening Receipts for manual linking", async () => {
+    renderAddExpense({ receiptData: { receiptId: "receipt-1", expenseName: "Scan" } });
+    await fillNameAndWaitForPrediction();
+    fireEvent.change(screen.getByLabelText(/category/i), { target: { value: "Entertainment" } });
+    fillRemainingFieldsAndSubmit();
+    fireEvent.click(await screen.findByRole("button", { name: /open receipts/i }));
+    expect(await screen.findByText("Receipt inbox")).toBeInTheDocument();
+    expect(screen.getByRole("dialog")).toHaveTextContent(/Starbucks Coffee.*Entertainment/);
+    fireEvent.keyDown(document, { key: "Escape" });
+    expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
+    expect(mockSaveRuleMutate).not.toHaveBeenCalled();
+  });
+
+  it("leaves the form available without offering a rule when the save fails", async () => {
+    mockAddMutate.mockImplementation((_payload, { onError }) => onError({ response: { status: 409 } }));
+    renderAddExpense();
+    await fillNameAndWaitForPrediction();
+    fireEvent.change(screen.getByLabelText(/category/i), { target: { value: "Entertainment" } });
+    fillRemainingFieldsAndSubmit();
+    expect(screen.getByLabelText(/name of the expense/i)).toHaveValue("Starbucks Coffee");
+    expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
   });
 
   it("does not prompt when the submitted category matches the ML prediction", async () => {
@@ -108,18 +169,18 @@ describe("AddExpense -- save-rule prompt (CAT-001-T05)", () => {
 
     fillRemainingFieldsAndSubmit();
 
-    await waitFor(() => expect(mockAddMutate).toHaveBeenCalled());
+    expect(await screen.findByText("Expense list")).toBeInTheDocument();
     expect(screen.queryByText(/remember that/i)).not.toBeInTheDocument();
   });
 
-  it("does not prompt for a plain, uncorrected submission with no ML prediction at all", () => {
+  it("does not prompt for a plain, uncorrected submission with no ML prediction at all", async () => {
     renderAddExpense();
 
-    fireEvent.change(screen.getByLabelText(/name of the expense/i), { target: { value: "AB" } }); // under the 3-char debounce threshold
+    fireEvent.change(screen.getByLabelText(/name of the expense/i), { target: { value: "AB" } });
     fireEvent.change(screen.getByLabelText(/category/i), { target: { value: "Food" } });
     fillRemainingFieldsAndSubmit();
 
-    expect(mockAddMutate).toHaveBeenCalled();
+    expect(await screen.findByText("Expense list")).toBeInTheDocument();
     expect(screen.queryByText(/remember that/i)).not.toBeInTheDocument();
   });
 
@@ -155,6 +216,23 @@ describe("AddExpense -- save-rule prompt (CAT-001-T05)", () => {
     expect(screen.queryByText(/remember that/i)).not.toBeInTheDocument();
   });
 
+  it("prevents duplicate confirmation and dismissal while the rule is saving", async () => {
+    renderAddExpense();
+    await fillNameAndWaitForPrediction();
+    fireEvent.change(screen.getByLabelText(/category/i), { target: { value: "Entertainment" } });
+    useSaveMerchantRuleMutation.mockReturnValue({ mutate: mockSaveRuleMutate, isPending: true });
+    fillRemainingFieldsAndSubmit();
+
+    expect(await screen.findByText("Expense list")).toBeInTheDocument();
+    const saving = screen.getByRole("button", { name: /saving/i });
+    expect(saving).toBeDisabled();
+    expect(screen.getByRole("button", { name: /no thanks/i })).toBeDisabled();
+    fireEvent.click(saving);
+    fireEvent.keyDown(document, { key: "Escape" });
+    expect(screen.getByRole("dialog")).toBeInTheDocument();
+    expect(mockSaveRuleMutate).not.toHaveBeenCalled();
+  });
+
   it("dismissing the prompt does not save a rule", async () => {
     renderAddExpense();
     await fillNameAndWaitForPrediction();
@@ -163,7 +241,10 @@ describe("AddExpense -- save-rule prompt (CAT-001-T05)", () => {
     fillRemainingFieldsAndSubmit();
 
     fireEvent.click(await screen.findByRole("button", { name: /no thanks/i }));
-
+    expect(screen.getByText("Expense list")).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("link", { name: "Add" }));
+    expect(await screen.findByLabelText(/name of the expense/i)).toHaveValue("");
+    expect(mockAddMutate).toHaveBeenCalledTimes(1);
     expect(mockSaveRuleMutate).not.toHaveBeenCalled();
     expect(screen.queryByText(/remember that/i)).not.toBeInTheDocument();
   });

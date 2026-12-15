@@ -1,6 +1,7 @@
 import React, { useState, useEffect } from "react";
 // DAT-001-T06 -- all money renders through the shared formatter.
 import { formatMoney } from "../../utils/money";
+import { differenceInCalendarDays } from "date-fns";
 import "./ExpenseItem.css";
 import { useNavigate } from "react-router-dom";
 import { useIsMobile } from "../hooks/useIsMobile";
@@ -11,6 +12,7 @@ import { useUpdateRecurringMutation } from "../../hooks/mutations/useUpdateRecur
 // Single expense card with edit, delete, and recurring-toggle actions.
 const ExpenseItem = ({
   expense,
+  today = new Date(),
   onDelete,
   setIsEdit,
   isMobileMenuOpen,
@@ -26,6 +28,7 @@ const ExpenseItem = ({
 
   const updateRecurringMutation = useUpdateRecurringMutation();
   const isRecurring = expense.isRecurring;
+  const isOccurrence = expense.isRecurringOccurrence === true;
 
   // Preserves the standalone card behavior when a parent is not coordinating mobile menus.
   useEffect(() => {
@@ -86,13 +89,7 @@ const ExpenseItem = ({
   // Formats date as: "Today / X days ago • DD Mon YYYY"
   const formatDate = (isoString) => {
     const date = new Date(isoString);
-    const now = new Date();
-
-    const diffMs = now - date;
-    const diffDays = Math.max(
-      0,
-      Math.floor(diffMs / (1000 * 60 * 60 * 24))
-    );
+    const diffDays = Math.max(0, differenceInCalendarDays(today, date));
 
     let relative;
     if (diffDays === 0) {
@@ -135,22 +132,24 @@ const ExpenseItem = ({
               </svg>
             </button>
 
-            <button className="icon-btn recurring" onClick={handleRecurring} title={isRecurring ? "Unmark recurring" : "Mark recurring"} aria-label={isRecurring ? "Unmark as recurring" : "Mark as recurring"} aria-pressed={isRecurring}>
-              {!isRecurring ?
-                  <svg viewBox="0 0 24 24" className="icon">
-                    <path d="M17 1l4 4-4 4"></path>
-                    <path d="M3 11V9a4 4 0 0 1 4-4h14"></path>
-                    <path d="M7 23l-4-4 4-4"></path>
-                    <path d="M21 13v2a4 4 0 0 1-4 4H3"></path>
-                  </svg>
-                :
-                  <svg viewBox="0 0 24 24" className="icon">
-                    <circle cx="12" cy="12" r="9" />
-                    <line x1="8" y1="8" x2="16" y2="16" />
-                    <line x1="16" y1="8" x2="8" y2="16" />
-                  </svg>
-              }
-            </button>
+            {!isOccurrence && (
+              <button className="icon-btn recurring" onClick={handleRecurring} title={isRecurring ? "Unmark recurring" : "Mark recurring"} aria-label={isRecurring ? "Unmark as recurring" : "Mark as recurring"} aria-pressed={isRecurring}>
+                {!isRecurring ?
+                    <svg viewBox="0 0 24 24" className="icon">
+                      <path d="M17 1l4 4-4 4"></path>
+                      <path d="M3 11V9a4 4 0 0 1 4-4h14"></path>
+                      <path d="M7 23l-4-4 4-4"></path>
+                      <path d="M21 13v2a4 4 0 0 1-4 4H3"></path>
+                    </svg>
+                  :
+                    <svg viewBox="0 0 24 24" className="icon">
+                      <circle cx="12" cy="12" r="9" />
+                      <line x1="8" y1="8" x2="16" y2="16" />
+                      <line x1="16" y1="8" x2="8" y2="16" />
+                    </svg>
+                }
+              </button>
+            )}
             
             <button className="icon-btn delete" onClick={() => onDelete(expense._id)} title="Delete" aria-label="Delete expense">
               <svg viewBox="0 0 24 24" className="icon">
@@ -184,9 +183,10 @@ const ExpenseItem = ({
       </div>
 
       <div className="expense-details">
-        <span className="expense-description">
-          {expense.expenseDescription}
-        </span>
+        {isOccurrence && <span className="expense-description">Recurring payment</span>}
+        {(!isOccurrence || expense.expenseDescription !== "Auto logged recurring expense") && (
+          <span className="expense-description">{expense.expenseDescription}</span>
+        )}
 
         <span className="expense-date">
           <span className="date-text">
@@ -204,9 +204,11 @@ const ExpenseItem = ({
             onDelete(expense._id);
           }}>Delete</button>
 
-          <button onClick={handleRecurring}>
-            {isRecurring ? 'Unmark recurring' : 'Mark Recurring'}
-          </button>
+          {!isOccurrence && (
+            <button onClick={handleRecurring}>
+              {isRecurring ? 'Unmark recurring' : 'Mark Recurring'}
+            </button>
+          )}
         </div>
       )}
     </div>

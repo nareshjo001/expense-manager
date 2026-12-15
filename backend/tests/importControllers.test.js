@@ -1,9 +1,3 @@
-// IMP-001-T04 -- Controllers/ImportControllers/*.js. Same fast
-// controller-unit-test pattern as duplicateCandidateControllers.test.js
-// -- importSessionService is mocked, so this proves only the HTTP
-// mapping (status codes, response shape, error-code -> status mapping),
-// not the business rules (already covered by
-// importSessionService.test.js).
 "use strict";
 
 const SERVICE_PATH = "../Services/ImportServices/importSessionService";
@@ -11,9 +5,6 @@ const SERVICE_PATH = "../Services/ImportServices/importSessionService";
 const USER_ID = "64f1a2b3c4d5e6f7a8b9c0aa";
 const VALID_SESSION_ID = "64f1a2b3c4d5e6f7a8b9c0cc";
 
-// Same shape importSessionService.js actually exports: CSV_ERROR_CODES's
-// own keys (TOO_MANY_ROWS/EMPTY_FILE/MALFORMED_ROW) spread in verbatim,
-// plus this service's own codes.
 const ERROR_CODES = Object.freeze({
   TOO_MANY_ROWS: "IMPORT_TOO_MANY_ROWS",
   EMPTY_FILE: "IMPORT_EMPTY_FILE",
@@ -24,6 +15,7 @@ const ERROR_CODES = Object.freeze({
   SESSION_NOT_PREVIEWING: "IMPORT_SESSION_NOT_PREVIEWING",
   ROW_NOT_FOUND: "IMPORT_ROW_NOT_FOUND",
   INVALID_DECISION: "IMPORT_INVALID_DECISION",
+  INVALID_ROW: "IMPORT_INVALID_ROW",
 });
 
 function makeError(code, message = "err") {
@@ -301,9 +293,11 @@ describe("decideImportRowController", () => {
     const res = makeRes();
     const req = makeReq({ params: { id: VALID_SESSION_ID, rowIndex: "0" }, body: { decision: "accept" } });
 
+    req.body.category = "Food";
     await decideRow.decideImportRowController(req, res);
 
     expect(decideImportRow).toHaveBeenCalledWith({
+      category: "Food",
       userId: USER_ID,
       sessionId: VALID_SESSION_ID,
       rowIndex: 0,
@@ -318,6 +312,7 @@ describe("decideImportRowController", () => {
     ["SESSION_NOT_PREVIEWING", 409],
     ["ROW_NOT_FOUND", 404],
     ["INVALID_DECISION", 400],
+    ["INVALID_ROW", 400],
   ])("maps %s to %i", async (codeKey, expectedStatus) => {
     const decideImportRow = jest.fn().mockRejectedValue(makeError(ERROR_CODES[codeKey]));
     const { decideRow } = loadControllers({ decideImportRow });

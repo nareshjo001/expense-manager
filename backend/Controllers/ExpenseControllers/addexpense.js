@@ -1,3 +1,4 @@
+const { normalizeExpenseAmount } = require('../../utils/money');
 const { UserModel, ExpenseModel, MlFeedbackModel } = require('../../config/Schemas');
 const { clearUserExpenseCache } = require('../../utils/expenseCache');
 const { synchronizeAfterMutation, reserve, abandon } = require('../../Services/syncRecoveryService');
@@ -5,17 +6,14 @@ const { normalizeCategory } = require('../../utils/categoryNormalization');
 const { logEvent } = require('../../utils/logger');
 const { annotateRecurringState } = require('../../Services/RecurringServices/recurringStateService');
 const axios = require("axios");
-// Remediation Workstream C -- shared ML_ROUTE validation + operations-token
 const { buildMlServiceUrl, mlOperationsHeaders, callMlService } = require('../../utils/mlServiceClient');
 
-// Category Normalization -- controlled 400 for an invalid/missing category,
 const INVALID_CATEGORY_RESPONSE = {
   success: false,
   message: 'Expense category is required and must be a valid, non-empty value.',
   errorCode: 'INVALID_CATEGORY',
 };
 
-// Hotfix -- production ValidationError: `wasMlCorrected: Cast to Boolean
 const normalizeOptionalBoolean = (value) => {
   if (value === undefined || value === null || value === '') {
     return { valid: true, value: undefined };
@@ -35,14 +33,12 @@ const INVALID_WAS_ML_CORRECTED_RESPONSE = {
   errorCode: 'INVALID_WAS_ML_CORRECTED',
 };
 
-// Js now sends alongside a submission (ML-003-T04's suggestion banner).
 const INVALID_ML_ABSTAINED_RESPONSE = {
   success: false,
   message: 'mlAbstained must be a boolean value.',
   errorCode: 'INVALID_ML_ABSTAINED',
 };
 
-// Phase C -- Expense Mutation Reliability: add-expense idempotency.
 const isSameExpensePayload = (stored, incoming) => {
   if (!stored) return false;
 
@@ -51,7 +47,7 @@ const isSameExpensePayload = (stored, incoming) => {
   const storedCategory = normalizeCategory(stored.expenseCategory);
   const incomingCategory = normalizeCategory(incoming.expenseCategory);
   const categoryMatches = storedCategory !== null && storedCategory === incomingCategory;
-  const amountMatches = Number(stored.expenseAmount) === Number(incoming.expenseAmount);
+  const amountMatches = normalizeExpenseAmount(stored.expenseAmount) === incoming.expenseAmount;
 
   const storedDate = new Date(stored.expenseDate);
   const incomingDate = new Date(incoming.expenseDate);
@@ -69,14 +65,14 @@ const IDEMPOTENCY_CONFLICT_RESPONSE = {
   errorCode: 'IDEMPOTENCY_KEY_CONFLICT',
 };
 
-// Builds the replay success response: the identical 2xx contract a first
-const buildReplayResponse = async (userId, existingExpense) => {
+const buildReplayResponse = async (userId, existingExpense, requestId) => {
+  await recordExpenseFeedback(existingExpense, requestId);
   const derivedData = await synchronizeAfterMutation({
     userId,
     budgetDates: [existingExpense.expenseDate],
   });
 
-  // A replayed add can return an expense that was marked recurring since
+  // A replay must reflect any recurring changes since the original request.
   const annotatedExpense = await annotateRecurringState(userId, existingExpense);
 
   return {
@@ -88,7 +84,6 @@ const buildReplayResponse = async (userId, existingExpense) => {
   };
 };
 
-// Server-derived source of truth for whether a genuine ML correction occurred.
 const deriveMlCorrection = (mlPredictedCategory, normalizedExpenseCategory) => {
   const predicted = normalizeCategory(mlPredictedCategory);
 
@@ -99,7 +94,6 @@ const deriveMlCorrection = (mlPredictedCategory, normalizedExpenseCategory) => {
   return { hasPrediction: true, corrected: predicted !== normalizedExpenseCategory };
 };
 
-// Js's MlFeedbackSchema for the full 2x2 rationale).
 const deriveMlOutcome = (abstained, corrected) => {
   if (abstained) {
     return corrected ? 'abstained' : 'viewed';
@@ -107,50 +101,82 @@ const deriveMlOutcome = (abstained, corrected) => {
   return corrected ? 'corrected' : 'accepted';
 };
 
+// Use the confirmed expense ID to deduplicate feedback across retries.
+const recordExpenseFeedback = async (expense, requestId) => {
+  if (!expense.mlFeedbackExpected || !expense._id) return;
+
+  try {
+    const { hasPrediction, corrected } = deriveMlCorrection(
+      expense.mlPredictedCategory, expense.expenseCategory
+    );
+    if (!hasPrediction) return;
+    const abstained = expense.wasMlAbstained === true;
+    const feedback = new MlFeedbackModel({
+      _id: expense._id,
+      expenseId: expense._id,
+      userId: expense.userId,
+      expenseName: expense.expenseName,
+      predictedCategory: expense.mlPredictedCategory,
+      actualCategory: expense.expenseCategory,
+      confidence: expense.mlConfidence,
+      corrected,
+      abstained,
+      outcome: deriveMlOutcome(abstained, corrected),
+      status: corrected ? 'pending' : null,
+    });
+    await feedback.save();
+  } catch (error) {
+    if (error?.code === 11000 && error.keyPattern?._id === 1) return;
+    logEvent({ level: 'warn', scope: 'ml', event: 'expense_feedback_save_failed',
+      requestId, errorName: error?.name, errorCode: error?.code });
+  }
+};
+
 const addExpense = async (req, res) => {
-  // Phase C.2 -- declared outside the try block so the catch below can
   let ownerUserId = null;
   let budgetReservations = [];
   let reportReservation = null;
-  let primaryWriteCommitted = false;
   let writeStatus = "not-dispatched";
 
   try {
-    // Destructure expense data from request body
-    const { id, expenseName, expenseCategory, expenseAmount, expenseDate, expenseDescription, mlPredictedCategory, mlConfidence, wasMlCorrected, mlAbstained } = req.body;
+    const { id, expenseName, expenseCategory, expenseDate, expenseDescription, mlPredictedCategory, mlConfidence, wasMlCorrected, mlAbstained } = req.body;
 
-    // Get userId from verified JWT (set in auth middleware)
+    const expenseAmount = normalizeExpenseAmount(req.body.expenseAmount);
+    if (expenseAmount === null) {
+      return res.status(400).json({
+        success: false, errorCode: 'INVALID_AMOUNT',
+        message: 'Enter an expense that rounds to at least ₹0.01 and fits in whole paise.',
+      });
+    }
+
     const user = await UserModel.findById(req.userId);
     if (!user) {
       return res.status(401).json({ message: 'User does not exist', success: false });
     }
     ownerUserId = user._id;
 
-    // Category Normalization -- validated and canonicalized BEFORE the
     const normalizedCategory = normalizeCategory(expenseCategory);
     if (normalizedCategory === null) {
       return res.status(400).json(INVALID_CATEGORY_RESPONSE);
     }
 
-    // Hotfix -- normalize the optional `wasMlCorrected` boolean at the
     const wasMlCorrectedResult = normalizeOptionalBoolean(wasMlCorrected);
     if (!wasMlCorrectedResult.valid) {
       return res.status(400).json(INVALID_WAS_ML_CORRECTED_RESPONSE);
     }
     const normalizedWasMlCorrected = wasMlCorrectedResult.value;
 
-    // Normalize the optional `mlAbstained` boolean the same way, and default a legacy/absent value to false: a client that predates ML-003-T04 never abstains anything, so every prediction it sends was, by construction, committed.
     const mlAbstainedResult = normalizeOptionalBoolean(mlAbstained);
     if (!mlAbstainedResult.valid) {
       return res.status(400).json(INVALID_ML_ABSTAINED_RESPONSE);
     }
     const normalizedMlAbstained = mlAbstainedResult.value ?? false;
 
-    // Idempotency check -- BEFORE any write. Ownership-scoped: the lookup
+    // Check for retries before reserving work or calling the model.
     const existingById = await ExpenseModel.findOne({ userId: user._id, id }).lean();
     if (existingById) {
       if (isSameExpensePayload(existingById, { expenseName, expenseCategory: normalizedCategory, expenseAmount, expenseDate })) {
-        const replayResponse = await buildReplayResponse(user._id, existingById);
+        const replayResponse = await buildReplayResponse(user._id, existingById, req.requestId);
         return res.status(201).json(replayResponse);
       }
       return res.status(409).json(IDEMPOTENCY_CONFLICT_RESPONSE);
@@ -158,7 +184,6 @@ const addExpense = async (req, res) => {
 
     let finalDescription = expenseDescription;
     
-    // Generate a description via ML when none was provided.
     if (!expenseDescription || expenseDescription.trim() === '') {
         try {
             const response = await callMlService("generate-description", () =>
@@ -180,7 +205,9 @@ const addExpense = async (req, res) => {
         }
     }
 
-    // Create new expense document linked to the authenticated user
+    // Check eligibility before Mongoose fills in defaults.
+    const expectsFeedback = mlConfidence !== undefined && Boolean(normalizeCategory(mlPredictedCategory));
+
     const newExpense = new ExpenseModel({
         userId: user._id,
         id,
@@ -192,36 +219,10 @@ const addExpense = async (req, res) => {
         mlPredictedCategory,
         mlConfidence,
         wasMlCorrected: normalizedWasMlCorrected,
-        wasMlAbstained: normalizedMlAbstained
+        wasMlAbstained: normalizedMlAbstained,
+        ...(expectsFeedback && { mlFeedbackExpected: true })
     });
 
-    // Create new ML feedback document if a genuine ML prediction is available.
-    const { hasPrediction, corrected: mlCorrected } = deriveMlCorrection(
-      mlPredictedCategory,
-      normalizedCategory
-    );
-
-    if (hasPrediction && mlConfidence !== undefined) {
-        // Abstained is only meaningful for a real prediction; gate it on hasPrediction exactly like corrected already is, so a request with no prediction at all can never produce an outcome.
-        const mlOutcome = deriveMlOutcome(normalizedMlAbstained, mlCorrected);
-        const mlFeedback = new MlFeedbackModel({
-            expenseName,
-            predictedCategory: mlPredictedCategory,
-            actualCategory: normalizedCategory,
-            confidence: mlConfidence,
-            // Backward compatibility: keep the legacy boolean aligned with
-            // lifecycle status for existing backend consumers.
-            corrected: mlCorrected,
-            abstained: normalizedMlAbstained,
-            outcome: mlOutcome,
-            // "pending" only for a genuine, server-confirmed correction.
-            status: mlCorrected ? 'pending' : null,
-            userId: user._id
-        });
-        await mlFeedback.save();
-    }
-
-    // Phase C.1 -- reserve BEFORE the primary write. This is the durable,
     const reserved = await reserve({
       userId: user._id,
       budgetDates: [newExpense.expenseDate],
@@ -230,15 +231,12 @@ const addExpense = async (req, res) => {
     budgetReservations = reserved.budgetReservations;
     reportReservation = reserved.reportReservation;
 
-    // Save expense to database. This is the point the expense mutation
     writeStatus = "dispatched-ambiguous";
     try {
       await newExpense.save();
       writeStatus = "committed";
     } catch (saveErr) {
-      // A concurrent duplicate request (same userId+id) won the race
       if (saveErr && saveErr.code === 11000) {
-        // This attempt's OWN write definitively did not happen -- MongoDB's
         writeStatus = "no-write";
         await abandon({
           userId: user._id,
@@ -248,22 +246,19 @@ const addExpense = async (req, res) => {
 
         const winner = await ExpenseModel.findOne({ userId: user._id, id }).lean();
         if (winner && isSameExpensePayload(winner, { expenseName, expenseCategory: normalizedCategory, expenseAmount, expenseDate })) {
-          const replayResponse = await buildReplayResponse(user._id, winner);
+          const replayResponse = await buildReplayResponse(user._id, winner, req.requestId);
           return res.status(201).json(replayResponse);
         }
         return res.status(409).json(IDEMPOTENCY_CONFLICT_RESPONSE);
       }
-      // Phase C.4 -- every other rejection (network/timeout/write-concern/
+      // An ambiguous save may have committed, so leave recovery pending.
       throw saveErr;
     }
 
-    // The primary write is now KNOWN to have committed -- from this point
-    primaryWriteCommitted = true;
+    await recordExpenseFeedback(newExpense, req.requestId);
 
-    // Cache clearing is a pure optimization (utils/expenseCache.js's own
     await clearUserExpenseCache(user._id);
 
-    // Recalculate the budget and refresh the report. A failure in EITHER
     const derivedData = await synchronizeAfterMutation({
       userId: user._id,
       budgetDates: [newExpense.expenseDate],
@@ -271,7 +266,6 @@ const addExpense = async (req, res) => {
       reportToken: reportReservation && reportReservation.token,
     });
 
-    // Send success response. The expense is authoritative and committed
     res.status(201).json({
       message: 'Expense Created Successfully',
       success: true,
@@ -281,7 +275,6 @@ const addExpense = async (req, res) => {
     });
 
   } catch (err) {
-    // Phase C.3/C.4 requirement #4 -- abandon() may ONLY run when this
     const canSafelyAbandon = writeStatus === "not-dispatched" || writeStatus === "no-write";
     if (
       ownerUserId &&
@@ -295,7 +288,6 @@ const addExpense = async (req, res) => {
       }).catch(() => {});
     }
 
-    // Send generic server error response.
     logEvent({ level: 'error', scope: 'expense', event: 'add_expense_failed', requestId: req.requestId, errorName: err && err.name, errorCode: err && err.code });
     res.status(500).json({ message: 'Internal Server Error', success: false });
   }

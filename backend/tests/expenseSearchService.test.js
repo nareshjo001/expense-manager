@@ -1,11 +1,3 @@
-// EXP-002-T04 -- expenseSearchService.js. Under test: buildExpenseSearchFilter
-// produces the exact AND-combined Mongo filter EXP-002-T01's contract
-// defines, and searchExpenses wires it correctly through the existing
-// cursor-pagination helpers (utils/pagination.js) without reimplementing
-// them -- EXP-002-T01 already confirmed pagination itself needs no
-// redesign, so this suite does not re-test pagination's own correctness
-// (utils/pagination.test.js and tests/getByCustom.pagination.test.js
-// already do).
 "use strict";
 
 const { normalizeCategoryForGrouping } = require("../utils/categoryNormalization");
@@ -19,7 +11,7 @@ describe("EXP-002-T04 buildExpenseSearchFilter -- base date-range filter", () =>
     const filter = buildExpenseSearchFilter("user-1", { startDate: START, endDate: END });
     expect(filter).toEqual({
       userId: "user-1",
-      expenseDate: { $gte: START, $lte: END },
+      expenseDate: { $gte: START, $lt: new Date(END.getTime() + 1) },
     });
   });
 });
@@ -69,22 +61,24 @@ describe("EXP-002-T04 buildExpenseSearchFilter -- amount range", () => {
   test("both together combine into one range on the authoritative expenseAmount field", () => {
     const filter = buildExpenseSearchFilter("user-1", { startDate: START, endDate: END, minAmount: 10, maxAmount: 100 });
     expect(filter.expenseAmount).toEqual({ $gte: 10, $lte: 100 });
-    // Never the flag-gated shadow field -- EXP-002-T01 explicitly ruled
-    // this out.
     expect(filter.expenseAmountMinor).toBeUndefined();
   });
 });
 
 describe("EXP-002-T04 buildExpenseSearchFilter -- isRecurring", () => {
   test("true and false are both real filters, not treated as absent", () => {
-    expect(buildExpenseSearchFilter("user-1", { startDate: START, endDate: END, isRecurring: true }).isRecurring).toBe(true);
-    expect(buildExpenseSearchFilter("user-1", { startDate: START, endDate: END, isRecurring: false }).isRecurring).toBe(false);
+    const dates = { startDate: START, endDate: END };
+    const yes = buildExpenseSearchFilter("user-1", { ...dates, isRecurring: true }, ["owner"]);
+    const no = buildExpenseSearchFilter("user-1", { ...dates, isRecurring: false }, ["owner"]);
+    expect(yes.$and[0].$or).toContainEqual({ _id: { $in: ["owner"] } });
+    expect(no.$and[0].$nor).toEqual(yes.$and[0].$or);
   });
 
   test("omitted means no filter at all, not false", () => {
     const filter = buildExpenseSearchFilter("user-1", { startDate: START, endDate: END });
     expect(filter.isRecurring).toBeUndefined();
     expect("isRecurring" in filter).toBe(false);
+    expect(filter.$and).toBeUndefined();
   });
 });
 
@@ -101,11 +95,11 @@ describe("EXP-002-T04 buildExpenseSearchFilter -- AND-only combination (EXP-002-
     });
     expect(filter).toEqual({
       userId: "user-1",
-      expenseDate: { $gte: START, $lte: END },
+      expenseDate: { $gte: START, $lt: new Date(END.getTime() + 1) },
       expenseName: { $regex: "coffee", $options: "i" },
       expenseCategory: "Food",
       expenseAmount: { $gte: 5, $lte: 50 },
-      isRecurring: true,
+      $and: [{ $or: expect.arrayContaining([{ recurringDefinitionId: { $ne: null } }]) }],
     });
   });
 });
@@ -149,7 +143,7 @@ describe("EXP-002-T04 searchExpenses -- wiring through to ExpenseModel and pagin
     expect(capturedFilters[0]).toMatchObject({
       userId: "user-1",
       expenseCategory: "Food",
-      expenseDate: { $gte: START, $lte: END },
+      expenseDate: { $gte: START, $lt: new Date(END.getTime() + 1) },
     });
   });
 

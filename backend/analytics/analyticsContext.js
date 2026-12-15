@@ -1,3 +1,6 @@
+const { calendarParts, startOfDay, daysInMonth } = require("../utils/appCalendar");
+const { getMonthKey } = require("../utils/monthKeyNormalization");
+const { roundMoney, toMinorUnits, toRupees } = require("../utils/money");
 const dataProvider = require("./dataProvider");
 const { annotateRecurringState } = require("../Services/RecurringServices/recurringStateService");
 const {
@@ -33,7 +36,6 @@ const createAnalyticsContext = async (userId, { analysisDate } = {}) => {
     const rawPreviousYear = asArray(previousYearExpenses);
     const safeBudgetHistory = asArray(budgetHistory);
 
-    // Recurring-state authority (analytics closure): the four ranges above
     const mergedForAnnotation = [
         ...rawCurrentMonth,
         ...rawPreviousMonth,
@@ -45,7 +47,8 @@ const createAnalyticsContext = async (userId, { analysisDate } = {}) => {
     const takeAnnotated = (originalRange) => {
         const slice = annotatedMerged.slice(annotationOffset, annotationOffset + originalRange.length);
         annotationOffset += originalRange.length;
-        return slice;
+        return slice.map(row => Number.isFinite(row?.expenseAmount)
+            ? { ...row, expenseAmount: roundMoney(row.expenseAmount) } : row);
     };
 
     const safeCurrentMonth = takeAnnotated(rawCurrentMonth);
@@ -53,15 +56,15 @@ const createAnalyticsContext = async (userId, { analysisDate } = {}) => {
     const safeCurrentYear = takeAnnotated(rawCurrentYear);
     const safePreviousYear = takeAnnotated(rawPreviousYear);
 
-    const monthNames = ["Jan","Feb","Mar","Apr","May","Jun","Jul","Aug","Sep","Oct","Nov","Dec"];
-    const currentMonthKey = `${monthNames[now.getMonth()]} ${now.getFullYear()}`;
+    const { year, month, day } = calendarParts(now);
+    const currentMonthKey = getMonthKey(now);
 
     const currentMonthBudgetDoc = safeBudgetHistory.find(
     b => b.month === currentMonthKey
     );
 
     const sumExpenses = (safeCurrentMonth) =>
-        asArray(safeCurrentMonth).reduce((sum, e) => sum + (Number(e?.expenseAmount) || 0), 0);
+        toRupees(asArray(safeCurrentMonth).reduce((sum, e) => sum + toMinorUnits(Number(e?.expenseAmount) || 0), 0));
 
     const currentMonthEntry = {
         month: currentMonthKey,
@@ -73,70 +76,43 @@ const createAnalyticsContext = async (userId, { analysisDate } = {}) => {
 
     const budgetAnalyzerHistory = [currentMonthEntry, ...pastMonthsHistory];
 
-    const weekStartsOn = 1; // Monday
-    
-    const startOfToday = new Date(now);
-    startOfToday.setHours(0, 0, 0, 0);
-    
-    const startOfTomorrow = new Date(startOfToday);
-    startOfTomorrow.setDate(startOfTomorrow.getDate() + 1);
-    
-    const startOfYesterday = new Date(startOfToday);
-    startOfYesterday.setDate(startOfYesterday.getDate() - 1);
+    const startOfToday = startOfDay(year, month, day);
+    const startOfTomorrow = startOfDay(year, month, day + 1);
+    const startOfYesterday = startOfDay(year, month, day - 1);
 
-    // Distance in days back to the configured week-start weekday.
-    const dayOfWeek = startOfToday.getDay(); // 0=Sun .. 6=Sat
-    const daysSinceWeekStart = (dayOfWeek - weekStartsOn + 7) % 7;
-    
-    const startOfWeek = new Date(startOfToday);
-    startOfWeek.setDate(startOfWeek.getDate() - daysSinceWeekStart);
-    
-    const startOfPreviousWeek = new Date(startOfWeek);
-    startOfPreviousWeek.setDate(startOfPreviousWeek.getDate() - 7);
-    
-    const endOfPreviousWeek = new Date(startOfWeek);
-    
-    const currentQuarter = Math.floor(now.getMonth() / 3);
-    
-    const startOfQuarter = new Date(now.getFullYear(), currentQuarter * 3, 1);
+    const weekday = new Date(Date.UTC(year, month - 1, day)).getUTCDay();
+    const monday = day - (weekday + 6) % 7;
+    const startOfWeek = startOfDay(year, month, monday);
+    const startOfPreviousWeek = startOfDay(year, month, monday - 7);
+    const endOfPreviousWeek = startOfWeek;
 
-    const startOfPreviousQuarter = new Date(now.getFullYear(), currentQuarter * 3 - 3, 1);
- 
-    const endOfPreviousQuarter = new Date(startOfQuarter);
+    const quarterMonth = 1 + 3 * Math.floor((month - 1) / 3);
+    const startOfQuarter = startOfDay(year, quarterMonth);
+    const startOfPreviousQuarter = startOfDay(year, quarterMonth - 3);
+    const endOfPreviousQuarter = startOfQuarter;
 
     const filterBetween = (expenses, start, end) => {
         return asArray(expenses).filter((e) => {
             const d = new Date(e?.expenseDate);
-            if (Number.isNaN(d.getTime())) return false; // skip malformed dates silently, don't crash
+            if (Number.isNaN(d.getTime())) return false;
             return d >= start && d < end;
         });
     };
 
-    // CRITICAL FIX: `yesterday`, `previousWeek`, and `previousQuarter` can
     const recentExpensePool = [...safePreviousYear, ...safeCurrentYear];
 
-    const currentMonthStart = new Date(now.getFullYear(), now.getMonth(), 1);
+    const currentMonthStart = startOfDay(year, month);
 
-    // Forecasting V2 (architecture-closure correction): forecastAnalyzer.js
     const forecastMonthlySeries = buildCompletedMonthSeries(recentExpensePool, currentMonthStart);
     const forecastCurrentPartialMonthTotal = computeCurrentPartialMonthTotal(safeCurrentMonth);
 
-    // Prediction Layer V1: the per-category equivalent of the series above,
     const forecastCategorySeries = buildCompletedMonthCategorySeries(recentExpensePool, currentMonthStart);
     const forecastActiveDays = countActiveDays(recentExpensePool, currentMonthStart);
 
-    // Prediction Layer V1 (corrected): the budget the user has explicitly
-    const forecastTargetMonthStart = new Date(
-        currentMonthStart.getFullYear(),
-        currentMonthStart.getMonth() + 1,
-        1
-    );
-    const forecastTargetMonthKey =
-        `${monthNames[forecastTargetMonthStart.getMonth()]} ${forecastTargetMonthStart.getFullYear()}`;
+    const forecastTargetMonthKey = getMonthKey(startOfDay(year, month + 1));
     const forecastTargetMonthBudget =
         safeBudgetHistory.find((entry) => entry?.month === forecastTargetMonthKey) ?? null;
 
-    // Current-month nowcast input. Raw expense records stop at this
     const currentMonthForecastInput = buildCurrentMonthForecastInput({
         recentExpensePool,
         currentMonthExpenses: safeCurrentMonth,
@@ -164,15 +140,11 @@ const createAnalyticsContext = async (userId, { analysisDate } = {}) => {
         previousYearExpenses: safePreviousYear,
         budgetHistory: budgetAnalyzerHistory,
         trendData,
-        daysInMonth: new Date(now.getFullYear(), now.getMonth() + 1, 0).getDate(),
-        // Anomaly detection (V1): recentExpensePool already pools the full
+        daysInMonth: daysInMonth(now),
         recentExpensePool,
         currentMonthStart,
-        // Forecasting V2's only inputs -- aggregate-only, bounded, never
         forecastMonthlySeries,
         forecastCurrentPartialMonthTotal,
-        // Prediction Layer V1 -- all aggregate-only, all derived from data
-        // already fetched above.
         forecastCategorySeries,
         forecastActiveDays,
         forecastTargetMonthBudget,

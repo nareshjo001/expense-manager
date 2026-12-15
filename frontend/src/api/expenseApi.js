@@ -1,21 +1,18 @@
 import api from "./axios";
 
-// Thin wrappers over the /expense routes, routed through the shared axios instance for centralized auth/error handling.
-
 export const getLastWeekExpenses = async (signal) => {
   const { data } = await api.get("/expense/last-week", { signal });
   return data;
 };
 
-export const getExpensesByCategory = async (period, signal) => {
+export const getExpensesByCategory = async (period, signal, calendarPeriod) => {
   const { data } = await api.get("/expense/by-category", {
-    params: { period },
+    params: { period, calendarPeriod },
     signal,
   });
   return data;
 };
 
-// `pagination` ({ limit, cursor }) is optional to PASS, but the response is bounded either way: omitting `limit` no longer returns the full range, it returns the server's default page (50) plus `hasMore` and `nextCursor`.
 export const searchExpenses = async (startDate, endDate, signal, options) => {
   const { data } = await api.get("/expense/search", {
     params: {
@@ -54,7 +51,7 @@ export const updateExpense = async (editID, payload) => {
   return data;
 };
 
-// The backend reads the id from the request body, so it's passed via the data config key (axios's DELETE-body requirement).
+// This endpoint expects the ID in the request body.
 export const deleteExpense = async (id) => {
   const { data } = await api.delete("/expense/delete-expense", {
     data: { id },
@@ -62,7 +59,6 @@ export const deleteExpense = async (id) => {
   return data;
 };
 
-// Hits the shared /api/recurring route (not /expense) — kept here since ExpenseItem.js is its only caller.
 export const updateRecurringStatus = async (expenseId, isRecurring) => {
   const { data } = await api.patch("/api/recurring", { expenseId, isRecurring });
   return data;

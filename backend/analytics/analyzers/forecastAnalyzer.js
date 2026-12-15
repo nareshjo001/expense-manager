@@ -1,14 +1,12 @@
-// A pure, deterministic, explicitly-statistical (not "AI", not machine-learned) spending forecast analyzer. Aggregate-input boundary: only reads already-aggregated `monthlySeries`/`currentPartialMonthTotal`, never a raw expense record or any individual transaction field. No database/Redis/filesystem/HTTP/ML-service calls; the anchor is always the caller-supplied `currentMonthStart`, never discovered locally. Method: a Theil-Sen robust linear trend over trailing complete calendar months (see `fitRobustTrend` below), with a median/MAD-derived uncertainty range from the residuals -- a transparent statistical estimate over the user's own history, never a trained model or fabricated accuracy figure.
 "use strict";
 
+const { monthOrdinal, monthLabel, startOfMonth } = require("../../utils/appCalendar");
+
 const { forecast: RULES } = require("./scores/forecastRules");
-// Trend math lives in ./robustTrend.js (re-exported below) so the per-category breakdown can use the literal same function; every existing importer/test is unaffected.
 const { fitRobustTrend } = require("./robustTrend");
 const categoryForecastAllocator = require("./categoryForecastAllocator");
 const forecastBudgetRisk = require("./forecastBudgetRisk");
 
-// DAT-001-T03 -- shared with every other money-rounding call site via
-// backend/utils/money.js, instead of an independently redefined helper.
 const { roundMoney: round2 } = require("../../utils/money");
 
 const parseAnchorDate = (value) => {
@@ -16,7 +14,6 @@ const parseAnchorDate = (value) => {
   return Number.isNaN(date.getTime()) ? null : date;
 };
 
-// Turns forecastInputAggregator.js's "${year}-${monthIndex}" monthKey (0-indexed, local calendar) into a monotonically-increasing calendar-month ordinal (year*12+monthIndex), making a gap between non-adjacent months arithmetically visible. Returns null for a malformed string -- callers must treat that as invalid, never guess a position.
 const MONTH_KEY_PATTERN = /^(-?\d+)-(\d+)$/;
 function monthKeyToOrdinal(monthKey) {
   const match = typeof monthKey === "string" ? MONTH_KEY_PATTERN.exec(monthKey) : null;
@@ -27,12 +24,10 @@ function monthKeyToOrdinal(monthKey) {
   return year * 12 + monthIndex;
 }
 
-// Same ordinal space as monthKeyToOrdinal(), computed directly from a Date -- used for the anchor month, which arrives as a Date, not a monthKey string.
 function dateToOrdinal(date) {
-  return date.getFullYear() * 12 + date.getMonth();
+  return monthOrdinal(date);
 }
 
-// Validates and normalizes `monthlySeries` without mutating the caller's array -- malformed entries are silently dropped, never thrown. Sorted by ordinal ascending regardless of input order (making this analyzer, not just the aggregator's bucket walk, independent of input order); duplicate ordinals are summed as defense in depth. Also caps to `RULES.maxHistoryMonths` points, the same centralized cap forecastInputAggregator.js enforces.
 function sanitizeMonthlySeries(monthlySeries) {
   const source = Array.isArray(monthlySeries) ? monthlySeries : [];
   const byOrdinal = new Map();
@@ -45,7 +40,7 @@ function sanitizeMonthlySeries(monthlySeries) {
     try {
       amount = Number(entry.totalAmount);
     } catch {
-      continue; // e.g. Object.create(null) has no valueOf/toString -- skip, never throw
+      continue;
     }
     if (!Number.isFinite(amount)) continue;
     byOrdinal.set(ordinal, (byOrdinal.get(ordinal) ?? 0) + amount);
@@ -60,9 +55,6 @@ function sanitizeMonthlySeries(monthlySeries) {
     : points;
 }
 
-// fitRobustTrend now lives in ./robustTrend.js (re-exported below); see that file for the Theil-Sen rationale, calendar-gap note, and degenerate-input behavior.
-
-// Sum of the trend line's point estimates over `horizonMonths` consecutive future months from `anchorOrdinal`. Replaces V1's "single monthly value * horizonMonths", which couldn't express a trend: summing per-month projections means a rising/falling trend produces a meaningfully larger/smaller total, not a flat multiple. Not seasonal -- each month uses the same fitted slope (a documented limitation, not a hidden one).
 function projectHorizonTotal(intercept, slope, anchorOrdinal, horizonMonths) {
   let total = 0;
   for (let h = 0; h < horizonMonths; h += 1) {
@@ -71,7 +63,6 @@ function projectHorizonTotal(intercept, slope, anchorOrdinal, horizonMonths) {
   return total;
 }
 
-// Builds one horizon's public result. historyMonthsUsed/intercept/slope/residualMad/anchorOrdinal are computed once by the caller and reused across all three horizons.
 function buildHorizon({ horizonMonths, minHistoryMonths, reasonCode, historyMonthsUsed, anchorOrdinal, intercept, slope, residualMad }) {
   if (historyMonthsUsed < minHistoryMonths) {
     return {
@@ -86,7 +77,7 @@ function buildHorizon({ horizonMonths, minHistoryMonths, reasonCode, historyMont
   }
 
   const rawEstimate = projectHorizonTotal(intercept, slope, anchorOrdinal, horizonMonths);
-  // Spending cannot be negative -- floored at zero before the range is built around it, so 0 <= lower <= estimate <= upper always holds, even in a steep-decline case.
+  // Floor negative estimates before rounding.
   const estimate = Math.max(0, rawEstimate);
 
   const spread = residualMad * RULES.madScaleConstant * horizonMonths;
@@ -104,19 +95,12 @@ function buildHorizon({ horizonMonths, minHistoryMonths, reasonCode, historyMont
   };
 }
 
-// The forecast's target month is the NEXT calendar month relative to the anchor -- never the anchor month itself. This is a real distinction from the legacy `nextMonthForecast` horizon, which has always projected at the anchor ordinal (preserved byte-for-byte below); the two are observably different whenever the trend isn't flat. Uses Date arithmetic (month + 1) so December -> January year rollover is handled by the platform.
 function nextCalendarMonthOf(date) {
-  return new Date(date.getFullYear(), date.getMonth() + 1, 1);
+  return startOfMonth(date, 1);
 }
 
-// Stable "YYYY-MM" label for a month-start Date. Never calls `new Date()` to discover "now".
-function formatMonthKey(date) {
-  const year = date.getFullYear();
-  const month = String(date.getMonth() + 1).padStart(2, "0");
-  return `${year}-${month}`;
-}
+const formatMonthKey = monthLabel;
 
-// A purely descriptive summary of the history behind the estimates -- never gates or alters any forecast value (the per-horizon minHistoryMonthsFor* rules are the only gates), and never states an accuracy figure since none is measured.
 function buildDataQuality({ completedMonths, activeDays, points }) {
   const { statuses, warnings: WARN, sufficientCompletedMonths } = RULES.dataQuality;
   const warnings = [];
@@ -125,7 +109,7 @@ function buildDataQuality({ completedMonths, activeDays, points }) {
     warnings.push(WARN.limitedHistory);
   }
 
-  // A calendar gap means the observed months aren't contiguous, which the straight-line trend doesn't model -- surfaced as an explicit warning rather than silently affecting the estimate.
+  // Gaps in history still count as elapsed calendar months.
   if (Array.isArray(points) && points.length >= 2) {
     const span = points[points.length - 1].ordinal - points[0].ordinal + 1;
     if (span > points.length) warnings.push(WARN.historyGaps);
@@ -140,7 +124,6 @@ function buildDataQuality({ completedMonths, activeDays, points }) {
   };
 }
 
-/* @param {object} input */
 const analyze = ({
   monthlySeries = [],
   currentPartialMonthTotal = 0,
@@ -223,7 +206,7 @@ const analyze = ({
     };
   }
 
-  // The future projection always starts at the anchor month's own real calendar ordinal, never "however many points happen to be in history" -- so a gap anywhere in the history can never shift where the forecast horizon begins.
+  // Anchor projections to the calendar even when history has gaps.
   const anchorOrdinal = dateToOrdinal(monthStart);
 
   const points = sanitizeMonthlySeries(monthlySeries);
@@ -231,10 +214,9 @@ const analyze = ({
 
   const { slope, intercept, residualMad } = fitRobustTrend(points);
 
-  // Legacy horizons -- byte-for-byte the committed v3 behavior, projected at the anchor ordinal (the current, in-progress month). Deliberately untouched, including `nextMonthForecast`'s historically misleading name -- existing consumers depend on these exact values.
+  // Keep the legacy horizons for older clients.
   const horizons = emptyHorizons(anchorOrdinal, intercept, slope, residualMad, historyMonthsUsed);
 
-  // The true next-calendar-month forecast, evaluated at anchorOrdinal + 1 -- one month beyond the legacy horizon, same engine (trend, spread, gate, flooring, reason code), only the target ordinal differs.
   const nextCalendarMonthStart = nextCalendarMonthOf(monthStart);
   const nextCalendarOrdinal = anchorOrdinal + 1;
 
@@ -249,7 +231,6 @@ const analyze = ({
     residualMad,
   });
 
-  // Reconciles to the true next-calendar-month estimate (never the legacy current-month projection), projected at the same target ordinal.
   const categoryBreakdown = nextCalendarMonthForecast.hasData
     ? categoryForecastAllocator.allocate({
         categorySeries,
@@ -262,7 +243,6 @@ const analyze = ({
     hasData: horizons.nextMonthForecast.hasData,
     method: RULES.methodVersion,
     historyMonthsAvailable: historyMonthsUsed,
-    // The next calendar month -- what nextCalendarMonthForecast targets, never the anchor/current month.
     targetMonth: formatMonthKey(nextCalendarMonthStart),
     dataQuality: buildDataQuality({
       completedMonths: historyMonthsUsed,
@@ -275,12 +255,10 @@ const analyze = ({
       categories: categoryBreakdown.categories,
       categoriesReasonCode: categoryBreakdown.hasData ? null : categoryBreakdown.reasonCode,
     },
-    // Forecast-vs-budget interpretation for the true target month only, reusing forecastBudgetRisk.js's own thresholds; reports `no_budget` when the user hasn't created a budget for that specific month -- no other month's budget is ever substituted.
     budgetRisk: forecastBudgetRisk.evaluate({
       predictedTotal: nextCalendarMonthForecast.hasData ? nextCalendarMonthForecast.estimate : null,
       targetMonthBudget,
     }),
-    // Explicit, separate representation of the current partial month -- never merged into history/estimates; purely observational, not a forecast input.
     currentPartialMonth,
     ...horizons,
   };
@@ -288,6 +266,5 @@ const analyze = ({
 
 module.exports = {
   analyze,
-  // Exposed for direct unit testing of the trend math (see tests/analytics.forecast.test.js) -- not used by any other production module.
   fitRobustTrend,
 };

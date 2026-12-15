@@ -1,48 +1,38 @@
+const { parseDateRange } = require('../../utils/calendarDateRange');
 const { UserModel } = require('../../config/Schemas');
-const { sortAscending } = require('../../Services/HelperServices/getexpense.service');
 const { annotateRecurringState } = require('../../Services/RecurringServices/recurringStateService');
 const { resolveLimit, decodeCursor, PaginationValidationError } = require('../../utils/pagination');
-// DAT-001-T06 -- additive minor-unit fields; see utils/moneyView.js for why
-// they are derived at read time rather than read from the shadow columns.
 const { withMinorFieldsAll } = require('../../utils/moneyView');
-// Md.
 const { searchExpenses } = require('../../Services/ExpenseServices/expenseSearchService');
 
-// Cursor-paginated, user-scoped date-range search.
 const getByCustomPaginated = async (user, searchParams, limit, cursor) => {
-    // Js, not inline here.
-    const { page, hasMore, nextCursor } = await searchExpenses(user._id, searchParams, limit, cursor);
-    const annotated = await annotateRecurringState(user._id, page);
+    const { page, hasMore, nextCursor, ownerIds } = await searchExpenses(user._id, searchParams, limit, cursor);
+    const annotated = await annotateRecurringState(user._id, page, ownerIds);
 
-    return { data: withMinorFieldsAll(sortAscending(annotated), ['expenseAmount']), hasMore, nextCursor };
+    // Keep the cursor order stable across page boundaries.
+    return { data: withMinorFieldsAll(annotated, ['expenseAmount']), hasMore, nextCursor };
 };
 
 const getByCustom = async (req, res) => {
     try {
-        // Validate user 
         const user = await UserModel.findById(req.userId);
         if (!user) {
             return res.status(401).json({ message: 'User does not exist', success: false });
         }
 
-        // Extract custom date range + EXP-002's new optional filters from query params.
         const { startDate, endDate, limit: rawLimit, cursor: rawCursor, nameContains, category, minAmount, maxAmount, isRecurring } = req.query;
         
-        // Validate that both dates are provided
         if (!startDate || !endDate) {
             return res.status(400).json({ message: 'startDate and endDate are required', success: false });
         }
         
-        // Convert string query params into Date objects
-        const start = new Date(startDate);
-        const end = new Date(endDate);
+        // Direct callers can still supply unparsed date strings.
+        const { dateFrom: start, dateTo: end } = parseDateRange(startDate, endDate);
 
-        // Reject malformed dates.
-        if (isNaN(start.getTime()) || isNaN(end.getTime())) {
+        if (!start || !end || start > end) {
             return res.status(400).json({ message: 'startDate and endDate must be valid dates', success: false });
         }
 
-        // The 4 new optional filters: when this controller is called directly (bypassing expenseSearchValidation), values arrive as raw query strings; when called through the real route, Joi has already coerced minAmount/maxAmount to numbers and isRecurring to a boolean, so these conversions are no-ops in that path and only do real work for a direct-call caller.
         const searchParams = {
             startDate: start,
             endDate: end,
@@ -53,7 +43,6 @@ const getByCustom = async (req, res) => {
             isRecurring: isRecurring === undefined ? undefined : (isRecurring === true || isRecurring === 'true'),
         };
 
-        // `limit` is now always resolved to a bounded value.
         let limit;
         let cursor;
         try {
@@ -70,7 +59,6 @@ const getByCustom = async (req, res) => {
         return res.status(200).json({ message: 'Success', data, success: true, hasMore, nextCursor });
     
     } catch(err) {
-        // Catch unexpected server errors
         console.error(err);
         res.status(500).json({ message: 'Internal Server Error', success: false });
     }

@@ -1,3 +1,4 @@
+import { invalidateExpenseQueries } from "../../query/invalidateExpenseQueries";
 import { useMutation, useQueryClient } from "@tanstack/react-query";
 import { deleteExpense } from "../../api/expenseApi";
 import { queryKeys } from "../../query/queryKeys";
@@ -8,15 +9,12 @@ export const useDeleteExpenseMutation = () => {
 
   return useMutation({
     mutationFn: deleteExpense,
-    // Invalidates expense, budget, report, and chart data after a successful mutation.
     onSuccess: (_data, deletedExpenseId) => {
-      // Removes the deleted expense from every already-cached infinite (paged, custom-date-range) query immediately, so that list updates without waiting on the network refetch invalidateQueries still triggers below (which reconciles hasMore/nextCursor and any concurrent-edit drift in the background).
+      // Remove the expense from every cached page.
       removeExpenseFromCachedPages(queryClient, deletedExpenseId);
 
-      queryClient.invalidateQueries({ queryKey: queryKeys.expenses.all });
-      queryClient.invalidateQueries({ queryKey: queryKeys.budgets.all });
-      queryClient.invalidateQueries({ queryKey: queryKeys.reports.all });
-      queryClient.invalidateQueries({ queryKey: queryKeys.charts.all });
+      invalidateExpenseQueries(queryClient);
+      queryClient.invalidateQueries({ queryKey: queryKeys.receipts.all });
     },
   });
 };

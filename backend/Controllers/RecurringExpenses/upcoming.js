@@ -1,12 +1,10 @@
 "use strict";
 
-// GET /api/recurring/upcoming, with date bounds.
 const { RecurringExpenseModel } = require("../../models/RecurringExpense");
 const { projectUpcoming, MAX_PROJECTION_DAYS } = require("../../Services/RecurringServices/upcomingProjection");
-// DAT-001-T06 -- responses carry minor units additively.
 const { toMinorOrNull } = require("../../utils/moneyView");
 
-const DEFAULT_WINDOW_DAYS = 92; // ~3 months: enough to plan against, short enough to still be true.
+const DEFAULT_WINDOW_DAYS = 92;
 const MS_PER_DAY = 24 * 60 * 60 * 1000;
 
 function parseDateParam(raw, fallback) {
@@ -27,7 +25,6 @@ const getUpcoming = async (req, res) => {
     let from;
     let to;
     try {
-      // Default window starts now, not at the beginning of the month: the question this endpoint answers is "what is coming", and an occurrence that already happened is not coming.
       from = parseDateParam(req.query.from, new Date(now.getTime() - MS_PER_DAY));
       to = parseDateParam(req.query.to, new Date(now.getTime() + DEFAULT_WINDOW_DAYS * MS_PER_DAY));
     } catch (validationErr) {
@@ -40,7 +37,6 @@ const getUpcoming = async (req, res) => {
 
     const windowDays = Math.ceil((to - from) / MS_PER_DAY);
     if (windowDays > MAX_PROJECTION_DAYS) {
-      // Refused rather than silently truncated.
       return res.status(400).json({
         message: `Requested window of ${windowDays} days exceeds the maximum of ${MAX_PROJECTION_DAYS}`,
         success: false,
@@ -48,12 +44,10 @@ const getUpcoming = async (req, res) => {
       });
     }
 
-    // User-scoped. Another user's definitions must never reach this projection -- the same rule every read path in this codebase follows.
     const definitions = await RecurringExpenseModel.find({ userId: req.userId, status: 'active' }).lean();
 
-    const { occurrences, summary } = projectUpcoming(definitions, { from, to, now });
+    const { occurrences, summary, nextEntry } = projectUpcoming(definitions, { from, to, now });
 
-    // Js, and the reason the projection's totalMinor can be trusted.
     const withMinor = occurrences.map((o) => ({
       ...o,
       expenseAmountMinor:
@@ -71,8 +65,10 @@ const getUpcoming = async (req, res) => {
       data: withMinor,
       summary: { ...summary, totalMinor },
       window: { from: from.toISOString(), to: to.toISOString() },
-      // The client needs this to decide whether to show a "schedule is
-      // behind" warning, and to know the projection is a projection.
+      // Only the default upper bound moves with time.
+      nextEntryAt: nextEntry && !String(req.query.to ?? "").trim()
+        ? new Date(nextEntry.getTime() - DEFAULT_WINDOW_DAYS * MS_PER_DAY).toISOString()
+        : null,
       generatedAt: now.toISOString(),
     });
   } catch (err) {

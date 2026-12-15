@@ -1,19 +1,3 @@
-// OCR-004-T04 -- security-focused integration tests for the receipt inbox
-// read/list/detail/link/unlink/delete layer (Services/ReceiptServices/
-// receiptQueryService.js) exercised REAL and un-mocked, mirroring
-// tests/exportSecurity.test.js's own coverage style from DAT-004: only
-// the Mongoose models (models/Receipt.js, config/Schemas.js's
-// ExpenseModel) and the storage adapter are faked, the same no-real-Mongo
-// pattern every other test file in this suite uses. This file exists to
-// PROVE, not assume, that:
-//   1. user B can never list/view/get-the-image-pointer-for/link/unlink/
-//      mark-reviewed/delete user A's receipt -- every path collapses to
-//      NOT_FOUND, never a distinct "forbidden" outcome that would let a
-//      caller tell "not yours" apart from "doesn't exist",
-//   2. linking a receipt to an expense owned by a DIFFERENT user is
-//      rejected even when the receipt itself belongs to the caller,
-//   3. the raw storageKey never appears in any client-shaped result
-//      (list/detail/link/unlink/markReviewed all use toSafeShape).
 "use strict";
 
 const RECEIPT_MODEL_PATH = "../models/Receipt";
@@ -27,6 +11,7 @@ function matchesFilter(doc, filter) {
   return Object.entries(filter).every(([key, cond]) => {
     const value = doc[key];
     if (cond !== null && typeof cond === "object" && !(cond instanceof Date)) {
+      if ("$in" in cond) return cond.$in.includes(value ?? null);
       if ("$ne" in cond) {
         const target = cond.$ne;
         if (target === null) return value !== null && value !== undefined;
@@ -114,6 +99,12 @@ function buildReceiptStore(seedDocs = []) {
     state,
     find: jest.fn((filter = {}) => makeQuery(() => state.filter((d) => matchesFilter(d, filter)))),
     findOne: jest.fn((filter = {}) => makeQuery(() => state.find((d) => matchesFilter(d, filter)) || null)),
+    findOneAndUpdate: jest.fn((filter, update) => makeQuery(() => {
+      const doc = state.find((item) => matchesFilter(item, filter));
+      if (!doc) return null;
+      Object.assign(doc, update.$set);
+      return doc;
+    })),
     deleteOne: jest.fn(async (filter = {}) => {
       const idx = state.findIndex((d) => matchesFilter(d, filter));
       if (idx >= 0) state.splice(idx, 1);
@@ -137,9 +128,6 @@ function loadRealService({ receipts = [], expenses = [] } = {}) {
   const deleteReceiptObject = jest.fn(async () => {});
   const getReceiptObjectStream = jest.fn(async () => ({ pipe: jest.fn() }));
 
-  // Accepts a real 24-hex ObjectId OR this test file's own simple fixture
-  // ids (r1, e1, ...) so the security scenarios below don't need to spell
-  // out full ObjectId-shaped ids everywhere.
   jest.doMock("mongoose", () => ({
     Types: {
       ObjectId: {

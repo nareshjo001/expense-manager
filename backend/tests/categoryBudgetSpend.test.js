@@ -1,7 +1,4 @@
-// BUD-001-T07 -- categoryBudgetSpend.aggregateSpentByCategory (invariant I9):
-// legacy-casing merge, Uncategorized bucket, exact minor-unit conversion,
-// and the exact aggregation pipeline sent to MongoDB. No database: the
-// ExpenseModel is mocked and fed raw $group output.
+process.env.APP_TIME_ZONE = Intl.DateTimeFormat().resolvedOptions().timeZone;
 
 jest.mock("../config/Schemas", () => ({
   ExpenseModel: { aggregate: jest.fn() },
@@ -27,7 +24,7 @@ describe("aggregateSpentByCategory -- pipeline", () => {
 
     expect(ExpenseModel.aggregate).toHaveBeenCalledTimes(1);
     const pipeline = lastPipeline();
-    expect(pipeline).toHaveLength(2);
+    expect(pipeline).toHaveLength(3);
 
     const { $match } = pipeline[0];
     expect(Object.keys($match).sort()).toEqual(["expenseDate", "userId"]);
@@ -36,7 +33,15 @@ describe("aggregateSpentByCategory -- pipeline", () => {
     expect($match.expenseDate).toEqual({ $gte: new Date(2026, 8, 1), $lt: new Date(2026, 9, 1) });
 
     expect(pipeline[1]).toEqual({
-      $group: { _id: "$expenseCategory", total: { $sum: "$expenseAmount" } },
+      $group: { _id: "$expenseCategory", total: { $sum: {
+        $trunc: { $add: [
+          { $multiply: [{ $toDecimal: { $toString: "$expenseAmount" } }, 100] },
+          { $cond: [{ $lt: ["$expenseAmount", 0] }, -0.5, 0.5] },
+        ] },
+      } } },
+    });
+    expect(pipeline[2]).toEqual({
+      $addFields: { total: { $toDouble: { $divide: ["$total", 100] } } },
     });
   });
 
@@ -124,9 +129,9 @@ describe("aggregateSpentByCategory -- money (ADR-0003)", () => {
 
   it("stays exact across merged buckets and repeated float sums", async () => {
     withGroups([
-      { _id: "food", total: 19.99 * 3 }, // 59.970000000000006
-      { _id: "Food", total: 1.1 + 2.2 }, // 3.3000000000000003
-      { _id: "Rent", total: 0.07 * 100 }, // 7.000000000000001
+      { _id: "food", total: 19.99 * 3 },
+      { _id: "Food", total: 1.1 + 2.2 },
+      { _id: "Rent", total: 0.07 * 100 },
     ]);
     const { byCategory, totalSpentMinor } = await aggregateSpentByCategory(USER_ID, "2026-09");
     expect(byCategory.get("Food")).toBe(6327);

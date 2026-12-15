@@ -1,4 +1,3 @@
-// Remediation Workstream D (3rd follow-up) -- proves the ACTUAL, real
 "use strict";
 
 const crypto = require("crypto");
@@ -24,7 +23,6 @@ afterEach(() => {
 });
 
 beforeEach(() => {
-  // The fixture is due in August and should advance to September. Pin the
   jest.useFakeTimers().setSystemTime(new Date("2026-08-15T12:00:00.000Z"));
 });
 
@@ -32,7 +30,6 @@ function occurrenceIdFor(recurringId, nextDueDate) {
   return crypto.createHash("sha256").update(`${recurringId}:${nextDueDate.toISOString()}`).digest("hex");
 }
 
-// Adapted verbatim (same update semantics) from
 function makeFakePendingSyncModel() {
   const store = new Map();
 
@@ -145,9 +142,8 @@ function makeFakePendingSyncModel() {
   };
 }
 
-// Fake ExpenseModel -- real uniqueness enforcement on { userId, id } (the
 function makeFakeExpenseModel() {
-  const docs = new Map(); // `${userId}:${id}` -> doc
+  const docs = new Map();
   return {
     _docs: docs,
     create: jest.fn(async (doc) => {
@@ -170,7 +166,6 @@ function makeFakeExpenseModel() {
   };
 }
 
-// Fake RecurringExpenseModel -- real mutable state (not just a call-count
 function makeFakeRecurringExpenseModel(initial) {
   const doc = { ...initial };
   return {
@@ -183,11 +178,18 @@ function makeFakeRecurringExpenseModel(initial) {
     })),
     findOneAndUpdate: jest.fn(async (filter, update) => {
       if (doc._id !== filter._id) return null;
-      if (filter.nextDueDate.getTime() !== doc.nextDueDate.getTime()) return null; // CAS miss
+      if (filter.nextDueDate.getTime() !== doc.nextDueDate.getTime()) return null;
       Object.assign(doc, update.$set);
       return { ...doc };
     }),
   };
+}
+
+function crashBeforeAdvance(model) {
+  const write = model.findOneAndUpdate.getMockImplementation();
+  model.findOneAndUpdate.mockImplementationOnce(write).mockImplementationOnce(() => {
+    throw new Error("simulated process crash before schedule advancement");
+  });
 }
 
 function loadRealCronJob({ recurringInitial, recalculateBudgetImpl, refreshReportImpl } = {}) {
@@ -200,8 +202,6 @@ function loadRealCronJob({ recurringInitial, recalculateBudgetImpl, refreshRepor
     }),
   }));
 
-  // REC-001 -- bypass the real Redis-backed lease in these unit tests; the
-  // job body should run exactly as before regardless of lease outcome.
   jest.doMock("../utils/jobLease", () => ({
     runWithLease: jest.fn(async (_jobName, _ttlMs, fn) => {
       await fn();
@@ -238,7 +238,6 @@ jest.doMock(SCHEMAS_PATH, () => ({ ExpenseModel: expenseModel, BudgetModel: budg
   const clearUserExpenseCacheMock = jest.fn().mockResolvedValue(undefined);
   jest.doMock(EXPENSE_CACHE_PATH, () => ({ clearUserExpenseCache: clearUserExpenseCacheMock }));
 
-  // Real syncRecoveryService.js, real budget.service.js's getMonthAnchor/
   const recalculateBudgetMock = jest.fn(recalculateBudgetImpl || (async () => ({ skipped: false })));
   jest.doMock(BUDGET_SERVICE_PATH, () => {
     const actual = jest.requireActual(BUDGET_SERVICE_PATH);
@@ -282,54 +281,46 @@ describe("Remediation Workstream D (3rd follow-up): real reservation ownership s
     const recurring = dueRecurring();
     const occurrenceId = occurrenceIdFor(recurring._id, recurring.nextDueDate);
 
-    // --- Run 1: reserve R1, insert succeeds, then CRASH before schedule
     const harness = loadRealCronJob({ recurringInitial: recurring });
-    harness.recurringExpenseModel.findOneAndUpdate.mockImplementationOnce(() => {
-      throw new Error("simulated process crash before schedule advancement");
-    });
+    crashBeforeAdvance(harness.recurringExpenseModel);
 
-    await harness.runCronCallback(); // Run 1
+    await harness.runCronCallback();
 
-    // 1-2. reserve R1 + insert succeeded.
     expect(harness.expenseModel._docs.size).toBe(1);
     const r1Doc = harness.pendingSyncModel._store.get(USER_ID);
     expect(r1Doc).toBeTruthy();
     expect(r1Doc.reservedReports).toHaveLength(1);
     const r1ReportToken = r1Doc.reservedReports[0].token;
-    expect(r1ReportToken).toBeTruthy(); // R1's durable Tier-2 evidence exists.
-    expect(r1Doc.reportPending).toBe(false); // 3. no synchronization occurred.
+    expect(r1ReportToken).toBeTruthy();
+    expect(r1Doc.reportPending).toBe(false);
     expect(harness.refreshReportMock).not.toHaveBeenCalled();
-    // Schedule was NOT advanced -- Run 1 crashed first.
     expect(harness.recurringExpenseModel._doc.nextDueDate.getTime()).toBe(recurring.nextDueDate.getTime());
+    expect(harness.recurringExpenseModel._doc.posting).toBe(true);
 
-    // --- Run 2: the next cron tick rediscovers the SAME due recurring
-    await harness.runCronCallback(); // Run 2
+    // The next tick rediscovers the same occurrence.
+    await harness.runCronCallback();
 
-    // 4. duplicate occurrence detected -- still exactly one expense document.
     expect(harness.expenseModel._docs.size).toBe(1);
     expect(harness.expenseModel.create).toHaveBeenCalledTimes(2);
 
-    // 5/8/9/10. Report reconciliation completed for real: confirm()
     expect(harness.refreshReportMock).toHaveBeenCalledTimes(1);
     expect(harness.recalculateBudgetMock).toHaveBeenCalledTimes(1);
 
     const finalDoc = harness.pendingSyncModel._store.get(USER_ID);
-    expect(finalDoc.reportPending).toBe(false); // pending cleared -- report is current.
-    // R2's OWN token was released by confirm() (a $pull naming exactly its
+    expect(finalDoc.reportPending).toBe(false);
     expect(finalDoc.reservedReports).toHaveLength(1);
     expect(finalDoc.reservedReports[0].token).toBe(r1ReportToken);
     expect(finalDoc.pendingBudgetMonths).toHaveLength(0);
 
-    // 11. schedule advanced exactly once, to next month.
-    expect(harness.recurringExpenseModel.findOneAndUpdate).toHaveBeenCalledTimes(2); // 1 throw (Run1) + 1 success (Run2)
-    const expectedNextDue = new Date(Date.UTC(2026, 8, 1, 0, 0, 0)); // Sept 1, 2026
+    const writes = harness.recurringExpenseModel.findOneAndUpdate.mock.calls;
+    expect(writes.map(([, update]) => update.$set.posting)).toEqual([true, false, true, false]);
+    expect(harness.recurringExpenseModel._doc.posting).toBe(false);
+    const expectedNextDue = new Date(Date.UTC(2026, 8, 1, 0, 0, 0));
     expect(harness.recurringExpenseModel._doc.nextDueDate.getTime()).toBe(expectedNextDue.getTime());
 
-    // 6. no duplicate notification/push on the replay.
     expect(harness.notificationCreateMock).not.toHaveBeenCalled();
     expect(harness.sendPushMock).not.toHaveBeenCalled();
 
-    // The occurrence itself, from Run 1, is untouched/uncorrupted.
     const storedExpense = harness.expenseModel._docs.get(`${USER_ID}:${occurrenceId}`);
     expect(storedExpense).toBeTruthy();
   });
@@ -343,35 +334,29 @@ describe("Remediation Workstream D (3rd follow-up): real reservation ownership s
         throw new Error("simulated transient refreshReport failure");
       },
     });
-    harness.recurringExpenseModel.findOneAndUpdate.mockImplementationOnce(() => {
-      throw new Error("simulated process crash before schedule advancement");
-    });
+    crashBeforeAdvance(harness.recurringExpenseModel);
 
-    await harness.runCronCallback(); // Run 1: insert + crash before sync.
-    await expect(harness.runCronCallback()).resolves.not.toThrow(); // Run 2: replay, reconciliation fails.
+    await harness.runCronCallback();
+    await expect(harness.runCronCallback()).resolves.not.toThrow();
 
     const finalDoc = harness.pendingSyncModel._store.get(USER_ID);
-    // confirm() already wrote reportPending:true durably BEFORE the failed
     expect(finalDoc.reportPending).toBe(true);
-    expect(harness.expenseModel._docs.size).toBe(1); // still no duplicate.
+    expect(harness.expenseModel._docs.size).toBe(1);
   });
 
   it("a fully-synchronized replay's own occurrence is never re-selected by a later tick -- no repeated revisions once genuinely complete", async () => {
     const recurring = dueRecurring();
 
     const harness = loadRealCronJob({ recurringInitial: recurring });
-    harness.recurringExpenseModel.findOneAndUpdate.mockImplementationOnce(() => {
-      throw new Error("simulated process crash before schedule advancement");
-    });
+    crashBeforeAdvance(harness.recurringExpenseModel);
 
-    await harness.runCronCallback(); // Run 1: insert + crash.
-    await harness.runCronCallback(); // Run 2: replay + full reconciliation + schedule advances.
+    await harness.runCronCallback();
+    await harness.runCronCallback();
 
     const revisionAfterRun2 = harness.pendingSyncModel._store.get(USER_ID).revision;
     const createCallsAfterRun2 = harness.expenseModel.create.mock.calls.length;
 
-    // Run 3: nextDueDate is now next month -- the real due-date query
-    await harness.runCronCallback(); // Run 3
+    await harness.runCronCallback();
 
     expect(harness.expenseModel.create.mock.calls.length).toBe(createCallsAfterRun2);
     expect(harness.pendingSyncModel._store.get(USER_ID).revision).toBe(revisionAfterRun2);

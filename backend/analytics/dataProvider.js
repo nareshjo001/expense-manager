@@ -1,4 +1,4 @@
-// Raw (unannotated) fetch -- analyticsContext.js batches all four of these
+const { calendarParts, startOfDay } = require("../utils/appCalendar");
 const { fetchExpenseRaw } = require('../Controllers/GetExpenseControllers/fetchExpenses');
 const { fetchBudgets } = require('../Controllers/BudgetControllers/fetchBudgets');
 
@@ -7,42 +7,19 @@ const resolveNow = (asOfDate) => {
   return Number.isNaN(date.getTime()) ? new Date() : date;
 };
 
-const getCurrentMonthExpenses = async (userId, asOfDate) => {
-  const today = resolveNow(asOfDate);
-  const startDate = new Date(today.getFullYear(), today.getMonth(), 1);
-  const endDate = new Date(today.getFullYear(), today.getMonth() + 1, 1);
-  endDate.setMilliseconds(endDate.getMilliseconds() - 1);
-
-  return await fetchExpenseRaw(startDate, endDate, userId);
-};
-
-const getPreviousMonthExpenses = async (userId, asOfDate) => {
-    const today = resolveNow(asOfDate);
-    const startDate = new Date(today.getFullYear(), today.getMonth() - 1, 1);
-    const endDate = new Date(today.getFullYear(), today.getMonth(), 1);
-    endDate.setMilliseconds(endDate.getMilliseconds() - 1);
-
-    return await fetchExpenseRaw(startDate, endDate, userId);
-};
-
-const getCurrentYearExpenses = async (userId, asOfDate) => {
-  const today = resolveNow(asOfDate);
-  const startDate = new Date(today.getFullYear(), 0, 1);
-  const endDate = new Date(today.getFullYear() + 1, 0, 1);
-  endDate.setMilliseconds(endDate.getMilliseconds() - 1);
-
-  return await fetchExpenseRaw(startDate, endDate, userId);
+// The expense query includes its upper bound.
+function periodExpenses(userId, asOfDate, offset, annual) {
+  const { year, month } = calendarParts(resolveNow(asOfDate));
+  const first = annual ? 1 + 12 * offset : month + offset;
+  const start = startOfDay(year, first);
+  const next = startOfDay(year, first + (annual ? 12 : 1));
+  return fetchExpenseRaw(start, new Date(next.getTime() - 1), userId);
 }
 
-const getPreviousYearExpenses = async (userId, asOfDate) => {
-    const year = resolveNow(asOfDate).getFullYear() - 1;
-    const startDate = new Date(year, 0, 1);
-    const endDate = new Date(year + 1, 0, 1);
-    endDate.setMilliseconds(endDate.getMilliseconds() - 1);
-
-    return await fetchExpenseRaw(startDate, endDate, userId);
-};
-
+const getCurrentMonthExpenses = (id, date) => periodExpenses(id, date, 0, false);
+const getPreviousMonthExpenses = (id, date) => periodExpenses(id, date, -1, false);
+const getCurrentYearExpenses = (id, date) => periodExpenses(id, date, 0, true);
+const getPreviousYearExpenses = (id, date) => periodExpenses(id, date, -1, true);
 
 const getAllBudgets = async (userId) => {
   const budgets = await fetchBudgets(userId);

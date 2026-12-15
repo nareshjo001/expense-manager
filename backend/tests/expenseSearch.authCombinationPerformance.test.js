@@ -1,42 +1,9 @@
-// EXP-002-T07 -- authorization, combination and performance/bounds tests
-// for GET /expense/search, on top of the coverage EXP-002-T02/T04 already
-// wrote (expenseSearchValidation.test.js, expenseSearchService.test.js,
-// getByCustom.filters.test.js/.pagination.test.js). This file does not
-// re-prove what those already cover (single-filter shapes, AND-combination
-// of all 5 at once on a positive match, span-cap alone, limit+1 alone) --
-// it targets what wasn't explicit yet:
-//
-//   Authorization: userId is NEVER client-controlled -- buildExpenseSearchFilter
-//   ignores a userId key smuggled into its params object, and getByCustom
-//   ignores any userId in the query string, scoping strictly to req.userId
-//   (set only by Middlewares/Auth.js's verifyToken from the verified JWT --
-//   confirmed by reading that file directly, not assumed). A failed user
-//   lookup short-circuits with 401 before any ExpenseModel query runs.
-//
-//   Combination: AND-only holds in the NEGATIVE direction too -- a document
-//   failing exactly one of five simultaneously-active filters is excluded,
-//   proven once per filter dimension (not just the positive "everything
-//   matches" case already covered elsewhere).
-//
-//   Performance/bounds: limit+1 holds under a combined (not single) filter;
-//   the max-span cap survives when every other optional filter is also
-//   present; and boundedness holds at a scale (150 synthetic docs) no
-//   hand-picked fixture exercises.
-//
-// No live MongoDB is available in this environment -- every model below
-// is an in-memory fake applying the REAL filter shapes the service
-// produces, the same "real control flow, fake datastore" pattern already
-// established in this codebase (tests/getByCustom.pagination.test.js,
-// tests/accountDeletionReconciliation.test.js). A genuine query-plan
-// verification (EXPLAIN showing the {userId,expenseDate} index is used,
-// not a collection scan) needs real MongoDB and is NOT claimed as done
-// here -- see the note in docs/expense/EXP-002-T03-T04-normalized-fields
-// -and-query-service.md and this task's tracker notes.
 "use strict";
 
 const { buildExpenseSearchFilter } = require("../Services/ExpenseServices/expenseSearchService");
 const { expenseSearchValidation } = require("../Middlewares/AuthValidation");
 
+const sift = require("sift").default;
 const SCHEMAS_PATH = "../config/Schemas";
 const RECURRING_STATE_PATH = "../Services/RecurringServices/recurringStateService";
 
@@ -65,15 +32,13 @@ function expenseDoc({ id, userId, dateStr, name = "x", category = "Food", amount
   };
 }
 
-// Same full-filter-shape in-memory emulator getByCustom.filters.test.js
-// established, reused here rather than a second hand-rolled copy.
 function makeExpenseModel(allDocs) {
   return {
     find: jest.fn((filter) => {
       let results = allDocs.filter((d) => String(d.userId) === String(filter.userId));
 
       if (filter.expenseDate) {
-        results = results.filter((d) => d.expenseDate >= filter.expenseDate.$gte && d.expenseDate <= filter.expenseDate.$lte);
+        results = results.filter((d) => d.expenseDate >= filter.expenseDate.$gte && d.expenseDate < filter.expenseDate.$lt);
       }
       if (filter.expenseName) {
         const re = new RegExp(filter.expenseName.$regex, filter.expenseName.$options);
@@ -86,9 +51,7 @@ function makeExpenseModel(allDocs) {
         if (filter.expenseAmount.$gte !== undefined) results = results.filter((d) => d.expenseAmount >= filter.expenseAmount.$gte);
         if (filter.expenseAmount.$lte !== undefined) results = results.filter((d) => d.expenseAmount <= filter.expenseAmount.$lte);
       }
-      if (filter.isRecurring !== undefined) {
-        results = results.filter((d) => d.isRecurring === filter.isRecurring);
-      }
+      if (filter.$and) results = results.filter(sift({ $and: filter.$and }));
 
       const chain = {
         sort: () => {
@@ -108,6 +71,11 @@ function loadController(allDocs, { userLookup } = {}) {
   jest.doMock(SCHEMAS_PATH, () => ({
     UserModel: { findById: jest.fn(userLookup || (async (id) => ({ _id: id }))) },
     ExpenseModel: makeExpenseModel(allDocs),
+  }));
+  jest.doMock("../models/RecurringExpense", () => ({
+    RecurringExpenseModel: {
+      distinct: async (_field, { userId }) => allDocs.filter((d) => d.userId === userId && d.isRecurring).map((d) => d._id),
+    },
   }));
   jest.doMock(RECURRING_STATE_PATH, () => ({
     annotateRecurringState: jest.fn(async (_userId, docs) => docs),
@@ -137,9 +105,6 @@ describe("EXP-002-T07 authorization -- userId can never come from client input",
     ];
     const { getByCustom } = loadController(docs);
 
-    // The authenticated caller is USER_A (req.userId, set only by
-    // verifyToken from the verified JWT -- never from the query string),
-    // but the query string itself claims to be USER_B.
     const req = {
       userId: USER_A,
       query: { userId: USER_B, startDate: "2026-01-01", endDate: "2026-01-31" },
@@ -195,9 +160,7 @@ describe("EXP-002-T07 authorization -- userId can never come from client input",
 });
 
 describe("EXP-002-T07 combination -- AND-only holds in the negative direction, per filter", () => {
-  // One document that matches every filter EXCEPT the one named, proving
-  // that filter's absence is actually load-bearing rather than
-  // coincidentally already-excluded by another predicate.
+  // Another user's expense matches every other filter.
   const base = { id: "spoiler", userId: USER_A, dateStr: "2026-01-15", name: "Grocery run", category: "Food", amount: 60, recurring: false };
   const matchAll = { id: "match", userId: USER_A, dateStr: "2026-01-15", name: "Grocery run", category: "Food", amount: 60, recurring: false };
   const sharedQuery = {
@@ -248,6 +211,9 @@ describe("EXP-002-T07 performance/bounds", () => {
     const limitSpy = jest.fn(() => ({ lean: async () => [] }));
     const ExpenseModel = { find: jest.fn(() => ({ sort: () => ({ limit: limitSpy }) })) };
     jest.doMock(SCHEMAS_PATH, () => ({ ExpenseModel }));
+    jest.doMock("../models/RecurringExpense", () => ({
+      RecurringExpenseModel: { distinct: async () => [] },
+    }));
     const { searchExpenses } = require("../Services/ExpenseServices/expenseSearchService");
 
     await searchExpenses(

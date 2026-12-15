@@ -1,4 +1,3 @@
-// Remediation Workstream D -- recurring-expense crash-gap recovery, extended
 "use strict";
 
 const crypto = require("crypto");
@@ -36,7 +35,6 @@ function occurrenceIdFor(recurringId, nextDueDate) {
   return crypto.createHash("sha256").update(`${recurringId}:${nextDueDate.toISOString()}`).digest("hex");
 }
 
-// `createBehavior` optionally overrides ExpenseModel.create's behavior:
 function loadCronJob({ dueExpenses, createBehavior, existingExpenseForDedupe, syncBehavior = {} } = {}) {
   jest.resetModules();
 
@@ -49,8 +47,6 @@ function loadCronJob({ dueExpenses, createBehavior, existingExpenseForDedupe, sy
     }),
   }));
 
-  // REC-001 -- bypass the real Redis-backed lease in these unit tests; the
-  // job body should run exactly as before regardless of lease outcome.
   jest.doMock("../utils/jobLease", () => ({
     runWithLease: jest.fn(async (_jobName, _ttlMs, fn) => {
       await fn();
@@ -58,8 +54,14 @@ function loadCronJob({ dueExpenses, createBehavior, existingExpenseForDedupe, sy
     }),
   }));
 
-  const findOneAndUpdateMock = jest.fn(async (...args) => {
-    callOrder.push("advanceSchedule");
+  const advanceSchedule = jest.fn();
+  const findOneAndUpdateMock = jest.fn(async (filter, update) => {
+    if (update.$set.nextDueDate) {
+      callOrder.push("advanceSchedule");
+      advanceSchedule(filter, update);
+    } else {
+      callOrder.push("claim");
+    }
     return { _id: "updated" };
   });
   jest.doMock(RECURRING_EXPENSE_PATH, () => ({
@@ -157,7 +159,7 @@ jest.doMock(SCHEMAS_PATH, () => ({ ExpenseModel: ExpenseModelMock, UserModel: no
     runCronCallback: async () => capturedCallback(),
     createdExpenses,
     createMock,
-    findOneAndUpdateMock,
+    advanceSchedule,
     notificationCreateMock,
     sendPushMock,
     clearUserExpenseCacheMock,
@@ -205,10 +207,9 @@ describe("Remediation Workstream D: recurring-expense crash-gap recovery (occurr
 
     await harness.runCronCallback();
 
-    expect(harness.findOneAndUpdateMock).not.toHaveBeenCalled();
+    expect(harness.advanceSchedule).not.toHaveBeenCalled();
     expect(harness.createdExpenses).toHaveLength(0);
-    // Ambiguous failure -- the pre-write reservation is durable evidence a
-    // write MAY have landed, so it must be left in place, never abandoned.
+    // An uncertain insert must leave recovery pending.
     expect(harness.abandonMock).not.toHaveBeenCalled();
     expect(harness.synchronizeAfterMutationMock).not.toHaveBeenCalled();
   });
@@ -220,17 +221,14 @@ describe("Remediation Workstream D: recurring-expense crash-gap recovery (occurr
     await harness.runCronCallback();
 
     expect(harness.createdExpenses).toHaveLength(1);
-    expect(harness.findOneAndUpdateMock).toHaveBeenCalledTimes(1);
+    expect(harness.advanceSchedule).toHaveBeenCalledTimes(1);
     expect(harness.reserveMock).toHaveBeenCalledTimes(1);
     expect(harness.synchronizeAfterMutationMock).toHaveBeenCalledTimes(1);
     expect(harness.clearUserExpenseCacheMock).toHaveBeenCalledTimes(1);
     expect(harness.notificationCreateMock).toHaveBeenCalledTimes(1);
     expect(harness.sendPushMock).toHaveBeenCalledTimes(1);
-    // Ordering: reserve() strictly before create(), which is strictly
-    // before synchronizeAfterMutation().
-    expect(harness.callOrder.indexOf("reserve")).toBeLessThan(harness.callOrder.indexOf("create"));
+    expect(harness.callOrder.slice(0, 4)).toEqual(["reserve", "claim", "create", "advanceSchedule"]);
     expect(harness.callOrder.indexOf("create")).toBeLessThan(harness.callOrder.indexOf("synchronizeAfterMutation"));
-    // synchronizeAfterMutation receives the SAME tokens reserve() returned.
     expect(harness.synchronizeAfterMutationMock).toHaveBeenCalledWith(
       expect.objectContaining({
         userId: USER_ID,
@@ -279,7 +277,7 @@ describe("Remediation Workstream D: recurring-expense crash-gap recovery (occurr
     await harness.runCronCallback();
 
     expect(harness.createdExpenses).toHaveLength(2);
-    expect(harness.findOneAndUpdateMock).toHaveBeenCalledTimes(2);
+    expect(harness.advanceSchedule).toHaveBeenCalledTimes(2);
     expect(harness.reserveMock).toHaveBeenCalledTimes(2);
   });
 
@@ -300,7 +298,6 @@ describe("Remediation Workstream D (follow-up): report/cache synchronization cra
 
     await harness.runCronCallback();
 
-    // reserve() happened before create() (asserted above in test 4/6/7) --
     expect(harness.reserveMock).toHaveBeenCalledWith(
       expect.objectContaining({ userId: USER_ID, reserveReport: true })
     );
@@ -310,7 +307,6 @@ describe("Remediation Workstream D (follow-up): report/cache synchronization cra
     const recurring = dueRecurring();
     const occurrenceId = occurrenceIdFor(recurring._id, recurring.nextDueDate);
 
-    // Simulates: a PRIOR run's insert committed (the expense exists) but
     const harness = loadCronJob({
       dueExpenses: [recurring],
       createBehavior: { throwOnce: "11000" },
@@ -319,22 +315,17 @@ describe("Remediation Workstream D (follow-up): report/cache synchronization cra
 
     await harness.runCronCallback();
 
-    // 3. Next run encounters the deterministic duplicate.
     expect(harness.createdExpenses).toHaveLength(0);
-    // Reservation-ownership correction: abandon() is NEVER called on this
     expect(harness.abandonMock).not.toHaveBeenCalled();
     expect(harness.repairIfPendingMock).not.toHaveBeenCalled();
-    // 5. The report is (eventually) synchronized -- via ONE
     expect(harness.synchronizeAfterMutationMock).toHaveBeenCalledTimes(1);
     expect(harness.synchronizeAfterMutationMock).toHaveBeenCalledWith(
       expect.objectContaining({ userId: USER_ID, budgetTokens: ["budget-token-1"], reportToken: "report-token-1" })
     );
-    // 4. The schedule still advances safely on the replay.
-    expect(harness.findOneAndUpdateMock).toHaveBeenCalledWith(
+    expect(harness.advanceSchedule).toHaveBeenCalledWith(
       expect.objectContaining({ _id: recurring._id, nextDueDate: recurring.nextDueDate }),
       expect.anything()
     );
-    // 6. No second expense inserted, and no duplicate notification/push.
     expect(harness.notificationCreateMock).not.toHaveBeenCalled();
     expect(harness.sendPushMock).not.toHaveBeenCalled();
   });
@@ -343,7 +334,6 @@ describe("Remediation Workstream D (follow-up): report/cache synchronization cra
     const recurring = dueRecurring();
     const occurrenceId = occurrenceIdFor(recurring._id, recurring.nextDueDate);
 
-    // synchronizeAfterMutation rejecting entirely (the worst case -- e.g. a
     const harness = loadCronJob({
       dueExpenses: [recurring],
       createBehavior: { throwOnce: "11000" },
@@ -356,9 +346,7 @@ describe("Remediation Workstream D (follow-up): report/cache synchronization cra
     expect(harness.createdExpenses).toHaveLength(0);
     expect(harness.abandonMock).not.toHaveBeenCalled();
     expect(harness.synchronizeAfterMutationMock).toHaveBeenCalledTimes(1);
-    // The schedule still advances -- the occurrence itself is durably
-    // inserted regardless of whether its sync reconciliation succeeded.
-    expect(harness.findOneAndUpdateMock).toHaveBeenCalledTimes(1);
+    expect(harness.advanceSchedule).toHaveBeenCalledTimes(1);
     expect(harness.notificationCreateMock).not.toHaveBeenCalled();
   });
 
@@ -377,7 +365,7 @@ describe("Remediation Workstream D (follow-up): report/cache synchronization cra
 
     expect(harness.createdExpenses).toHaveLength(0);
     expect(harness.synchronizeAfterMutationMock).toHaveBeenCalledTimes(1);
-    expect(harness.findOneAndUpdateMock).toHaveBeenCalledTimes(1);
+    expect(harness.advanceSchedule).toHaveBeenCalledTimes(1);
   });
 
   it("16. a synchronization failure after a successful insert leaves a durable repair path (recoveryPending) without duplicating the occurrence or blocking notification", async () => {
@@ -389,14 +377,9 @@ describe("Remediation Workstream D (follow-up): report/cache synchronization cra
 
     await expect(harness.runCronCallback()).resolves.not.toThrow();
 
-    // The expense still committed and the schedule still advanced --
-    // synchronization status never blocks the primary write's durability.
     expect(harness.createdExpenses).toHaveLength(1);
-    expect(harness.findOneAndUpdateMock).toHaveBeenCalledTimes(1);
-    // synchronizeAfterMutation's own confirm()-first design (see
+    expect(harness.advanceSchedule).toHaveBeenCalledTimes(1);
     expect(harness.synchronizeAfterMutationMock).toHaveBeenCalledTimes(1);
-    // Notification/push still proceed for the genuinely-new occurrence --
-    // a pending sync is not treated as an insert failure.
     expect(harness.notificationCreateMock).toHaveBeenCalledTimes(1);
   });
 
@@ -407,9 +390,8 @@ describe("Remediation Workstream D (follow-up): report/cache synchronization cra
       syncBehavior: { synchronizeThrows: true },
     });
 
-    // The per-recurring-item work is not wrapped in its own try/catch for
     await expect(harness.runCronCallback()).resolves.not.toThrow();
     expect(harness.createdExpenses).toHaveLength(1);
-    expect(harness.findOneAndUpdateMock).toHaveBeenCalledTimes(1);
+    expect(harness.advanceSchedule).toHaveBeenCalledTimes(1);
   });
 });

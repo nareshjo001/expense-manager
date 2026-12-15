@@ -1,21 +1,14 @@
 "use strict";
 
-// IMP-001-T03 -- best-effort column-mapping suggestion + per-row
-// map/validate for CSV import. Consumed by importSessionService.js
-// (T04): suggestColumnMapping backs POST /api/imports/headers's
-// suggestedMapping, and mapAndValidateRow is run once per CSV data row
-// while building an ImportSession's `rows` subdocuments.
+const { normalizeExpenseAmount } = require("../../utils/money");
 const { sanitizeCsvCell } = require("../../utils/csvStreamParser");
+const { normalizeCategory } = require("../../utils/categoryNormalization");
 const { parseCsvDate } = require("../../utils/dateParsing");
 const {
   IMPORT_TARGET_FIELDS,
   IMPORT_ROW_ERROR_CODES,
 } = require("../../utils/importTypes");
 
-// Common header spellings this app has seen from other tools' CSV
-// exports, lower-cased for case-insensitive matching. First alias that
-// matches a (trimmed, lower-cased) header wins; header order in the
-// file breaks ties (first matching column, left to right).
 const FIELD_ALIASES = Object.freeze({
   [IMPORT_TARGET_FIELDS.DATE]: ["date", "transaction date", "posted date"],
   [IMPORT_TARGET_FIELDS.AMOUNT]: ["amount", "transaction amount", "price", "cost"],
@@ -27,11 +20,6 @@ function normalizeHeader(header) {
   return String(header == null ? "" : header).trim().toLowerCase();
 }
 
-// { headerRow } -> { date, amount, merchant, category }, each either a
-// header string taken verbatim from headerRow (never re-cased/trimmed --
-// the exact value columnMapping needs to headerRow.indexOf() back
-// against later) or null when nothing in headerRow matches any alias
-// for that target field.
 function suggestColumnMapping({ headerRow }) {
   const normalized = (headerRow || []).map(normalizeHeader);
   const suggestion = {};
@@ -60,10 +48,6 @@ function readCell({ headerRow, rawRow, mappedHeader }) {
   return sanitizeCsvCell(String(raw == null ? "" : raw).trim());
 }
 
-// { headerRow, rawRow, columnMapping } -> { mapped, validationErrors }.
-// Never throws -- an invalid/missing field is recorded as a
-// validationErrors entry and the corresponding `mapped.*` value is null,
-// so the caller can still show the row in a preview UI.
 function mapAndValidateRow({ headerRow, rawRow, columnMapping }) {
   const validationErrors = [];
   const mapping = columnMapping || {};
@@ -73,7 +57,6 @@ function mapAndValidateRow({ headerRow, rawRow, columnMapping }) {
   const amountCell = readCell({ headerRow, rawRow, mappedHeader: mapping[IMPORT_TARGET_FIELDS.AMOUNT] });
   const categoryCell = readCell({ headerRow, rawRow, mappedHeader: mapping[IMPORT_TARGET_FIELDS.CATEGORY] });
 
-  // merchant -> expenseName
   let expenseName;
   if (merchantCell === "") {
     validationErrors.push(IMPORT_ROW_ERROR_CODES.MISSING_MERCHANT);
@@ -82,9 +65,7 @@ function mapAndValidateRow({ headerRow, rawRow, columnMapping }) {
     expenseName = merchantCell;
   }
 
-  // date -> expenseDate. Only validated for parseability -- never
-  // reformatted, the raw (sanitized) cell string is what's stored, same
-  // as a manually-added expense's own expenseDate input.
+  // Keep the original date cell for preview.
   let expenseDate;
   if (dateCell === "") {
     validationErrors.push(IMPORT_ROW_ERROR_CODES.MISSING_DATE);
@@ -99,21 +80,6 @@ function mapAndValidateRow({ headerRow, rawRow, columnMapping }) {
     }
   }
 
-  // amount -> expenseAmount. Strips a leading currency symbol and
-  // thousands separators only -- a negative sign is preserved
-  // deliberately (some export tools use negative amounts for
-  // refunds/credits; this mapper does not reject on sign, callers that
-  // care can filter on it).
-  //
-  // amountCell has already been through sanitizeCsvCell (readCell,
-  // above), which -- being built for CSV re-serialization, not
-  // numeric parsing -- may itself have (a) wrapped the value in a
-  // literal quote pair (a raw value containing a comma, e.g.
-  // "$1,234.56", trips sanitizeCsvCell's own CSV-quoting rule) and/or
-  // (b) prefixed a leading formula-guard apostrophe (a raw value
-  // starting with "-" -- OWASP's own formula-trigger char set -- e.g.
-  // "-19.99"). Both are undone here, before stripping $ and commas, so
-  // a sanitized-for-storage cell still parses as the number it was.
   let expenseAmount;
   if (amountCell === "") {
     validationErrors.push(IMPORT_ROW_ERROR_CODES.MISSING_AMOUNT);
@@ -127,8 +93,8 @@ function mapAndValidateRow({ headerRow, rawRow, columnMapping }) {
       unwrapped = unwrapped.slice(1);
     }
     const cleaned = unwrapped.replace(/\$/g, "").replace(/,/g, "").trim();
-    const parsedAmount = cleaned === "" ? NaN : Number(cleaned);
-    if (Number.isNaN(parsedAmount)) {
+    const parsedAmount = normalizeExpenseAmount(cleaned, { signed: true });
+    if (!Number.isFinite(parsedAmount)) {
       validationErrors.push(IMPORT_ROW_ERROR_CODES.INVALID_AMOUNT);
       expenseAmount = null;
     } else {
@@ -136,8 +102,6 @@ function mapAndValidateRow({ headerRow, rawRow, columnMapping }) {
     }
   }
 
-  // category -> expenseCategory. Optional (not in
-  // IMPORT_REQUIRED_TARGET_FIELDS) -- never produces a validation error.
   const expenseCategory = categoryCell === "" ? null : categoryCell;
 
   return {
@@ -146,7 +110,36 @@ function mapAndValidateRow({ headerRow, rawRow, columnMapping }) {
   };
 }
 
+function evaluateImportRow(row, categoryOverride) {
+  const mapped = row.mapped || {};
+  const normalizedCategory = categoryOverride === undefined
+    ? normalizeCategory(mapped.expenseCategory) || normalizeCategory(row.suggestedCategory)
+    : normalizeCategory(categoryOverride);
+  const expenseName = typeof mapped.expenseName === "string" ? mapped.expenseName.trim() : "";
+  const expenseAmount = Number.isFinite(mapped.expenseAmount)
+    ? normalizeExpenseAmount(mapped.expenseAmount, { signed: true }) : null;
+  const date = parseCsvDate(mapped.expenseDate);
+  const codes = IMPORT_ROW_ERROR_CODES;
+  const errors = new Set(row.validationErrors || []);
+  // Allow category corrections without hiding other row errors.
+  errors.delete(codes.MISSING_CATEGORY);
+  if (!normalizedCategory) errors.add(codes.MISSING_CATEGORY);
+  if (!expenseName) errors.add(codes.MISSING_MERCHANT);
+  if (!Number.isFinite(expenseAmount) && !errors.has(codes.MISSING_AMOUNT) && !errors.has(codes.INVALID_AMOUNT)) {
+    errors.add(mapped.expenseAmount == null ? codes.MISSING_AMOUNT : codes.INVALID_AMOUNT);
+  }
+  if (!date && !errors.has(codes.MISSING_DATE) && !errors.has(codes.INVALID_DATE)) {
+    errors.add(mapped.expenseDate ? codes.INVALID_DATE : codes.MISSING_DATE);
+  }
+  return {
+    normalizedCategory, expenseName, expenseAmount,
+    expenseDate: date ? new Date(date) : null,
+    validationErrors: [...errors],
+  };
+}
+
 module.exports = {
+  evaluateImportRow,
   suggestColumnMapping,
   mapAndValidateRow,
 };

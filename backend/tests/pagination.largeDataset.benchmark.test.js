@@ -1,41 +1,26 @@
-// EXP-003-T07 -- dedicated large-dataset performance/scale benchmark for
-// cursor pagination. pagination.test.js covers the primitives in
-// isolation; getByCustom.pagination.test.js and getIncome.pagination.test.js
-// already prove keyset-correctness (no skip/repeat) at a handful of
-// documents. Neither exercises what a real, large collection looks like:
-// many pages, many same-day ties (forcing the _id tie-break branch of the
-// $or filter repeatedly), and a wall-clock budget that would catch an
-// accidentally-quadratic regression (e.g. an implementation that re-scans
-// already-returned documents on every page) even though this in-memory
-// harness can't reproduce a real MongoDB index's actual query cost.
 "use strict";
 
 const SCHEMAS_PATH = "../config/Schemas";
-const FETCH_EXPENSES_PATH = "./fetchExpenses";
 const RECURRING_STATE_PATH = "../Services/RecurringServices/recurringStateService";
 const PERIOD_RESOLVER_PATH = "../Services/InsightServices/periodResolver";
 
 const USER_ID = "64f1a2b3c4d5e6f7a8b9c0aa";
 const DOC_COUNT = 5000;
 const PAGE_SIZE = 100;
-// Generous on purpose -- this guards against a pathological (e.g.
-// quadratic) regression, not a tight perf SLA; CI hardware varies.
+// Allow for slower hosts while catching pathological slowdowns.
 const WALL_CLOCK_BUDGET_MS = 5000;
 
 function objectId(n) {
   return n.toString(16).padStart(24, "0");
 }
 
-// Spreads documents over many distinct days AND clusters several documents
-// on the SAME day (id-descending as the tiebreak), so cursor paging is
-// forced through both branches of the keyset $or filter repeatedly, not
-// just the date-descending one.
+// Tied dates exercise the cursor's secondary key.
 function buildDocs(count, makeDoc) {
   const docs = [];
   let dayOffset = 0;
   let idCounter = 1;
   while (docs.length < count) {
-    const sameDayCount = 1 + (dayOffset % 4); // clusters of 1-4 per day
+    const sameDayCount = 1 + (dayOffset % 4);
     const dateStr = new Date(Date.UTC(2020, 0, 1 + dayOffset)).toISOString();
     for (let i = 0; i < sameDayCount && docs.length < count; i++) {
       docs.push(makeDoc(dateStr, objectId(idCounter++)));
@@ -52,15 +37,13 @@ function buildRes() {
   return res;
 }
 
-// Same in-memory fake-Mongoose-chain shape as getByCustom.pagination.test.js
-// -- applies the real $or keyset filter, not a simplified stand-in for it.
 function makeExpenseModel(allDocs) {
   return {
     find: jest.fn((filter) => {
       let results = allDocs.filter((d) => String(d.userId) === String(filter.userId));
 
       if (filter.expenseDate && filter.expenseDate.$gte) {
-        results = results.filter((d) => d.expenseDate >= filter.expenseDate.$gte && d.expenseDate <= filter.expenseDate.$lte);
+        results = results.filter((d) => d.expenseDate >= filter.expenseDate.$gte && d.expenseDate < filter.expenseDate.$lt);
       }
 
       if (filter.$or) {
@@ -87,7 +70,6 @@ function makeExpenseModel(allDocs) {
   };
 }
 
-// Same shape as getIncome.pagination.test.js's fake model.
 function makeIncomeModel(allDocs) {
   return {
     find: jest.fn((filter) => {
@@ -165,7 +147,6 @@ describe("GET /expense/search -- large-dataset cursor pagination", () => {
 
     const startedAt = Date.now();
     const seenIds = [];
-    const pageBoundaries = []; // { oldestInPage, newestInPage } per page, in fetch order (newest page first)
     let pageCount = 0;
     let cursor;
     let hasMore = true;
@@ -177,28 +158,10 @@ describe("GET /expense/search -- large-dataset cursor pagination", () => {
 
       expect(res.statusCode).toBe(200);
       pageCount += 1;
-      // Every page except possibly the last is exactly PAGE_SIZE -- proves
-      // the server never returns a short page while more data remains.
       if (res.body.hasMore) {
         expect(res.body.data).toHaveLength(PAGE_SIZE);
       } else {
         expect(res.body.data.length).toBeLessThanOrEqual(PAGE_SIZE);
-      }
-
-      // getByCustomPaginated re-sorts each PAGE to ascending (chronological)
-      // order before returning it (sortAscending in getbycustom.js), even
-      // though pages themselves are fetched newest-first via the cursor --
-      // so a page's own data must be ascending...
-      for (let i = 1; i < res.body.data.length; i++) {
-        expect(new Date(res.body.data[i].expenseDate).getTime()).toBeGreaterThanOrEqual(
-          new Date(res.body.data[i - 1].expenseDate).getTime()
-        );
-      }
-      if (res.body.data.length > 0) {
-        pageBoundaries.push({
-          oldestInPage: new Date(res.body.data[0].expenseDate).getTime(),
-          newestInPage: new Date(res.body.data[res.body.data.length - 1].expenseDate).getTime(),
-        });
       }
 
       res.body.data.forEach((d) => seenIds.push(d._id));
@@ -209,18 +172,13 @@ describe("GET /expense/search -- large-dataset cursor pagination", () => {
     const elapsedMs = Date.now() - startedAt;
 
     expect(seenIds).toHaveLength(DOC_COUNT);
-    expect(new Set(seenIds).size).toBe(DOC_COUNT); // no duplicates
+    expect(new Set(seenIds).size).toBe(DOC_COUNT);
     expect(pageCount).toBe(Math.ceil(DOC_COUNT / PAGE_SIZE));
 
-    // ...and pages themselves must be non-overlapping and strictly
-    // newest-to-oldest: each page's own newest item must be no newer than
-    // the PREVIOUS page's oldest item -- checked across the ENTIRE walk,
-    // so a boundary bug would show up as two pages sharing or reversing a
-    // date range.
-    for (let i = 1; i < pageBoundaries.length; i++) {
-      expect(pageBoundaries[i].newestInPage).toBeLessThanOrEqual(pageBoundaries[i - 1].oldestInPage);
-    }
-
+    const expectedIds = [...docs]
+      .sort((a, b) => b.expenseDate - a.expenseDate || b._id.localeCompare(a._id))
+      .map((doc) => doc._id);
+    expect(seenIds).toEqual(expectedIds);
     expect(elapsedMs).toBeLessThan(WALL_CLOCK_BUDGET_MS);
   });
 });

@@ -1,47 +1,21 @@
-// PRV-001-T07 -- reconciliation, audit and recovery tests for the account
-// deletion pipeline.
-//
-// Unlike every other accountDeletion* suite, this file does NOT mock
-// accountDeletionOrchestrator.js, accountDeletionTierASteps.js or
-// accountDeletionTierBSteps.js -- it wires the REAL orchestrator against
-// the REAL Tier A + Tier B step modules (exactly the combined list
-// cron/accountDeletionJob.js builds), and only fakes the bottom of the
-// dependency tree: the Mongoose models themselves, via a small in-memory
-// store. This is the same "real control flow against a fake datastore"
-// approach tests/retryPush.itemClaim.test.js and
-// tests/recurringJob.reservationOwnership.test.js already use elsewhere in
-// this codebase for testing genuine concurrency/idempotency properties
-// without a live MongoDB -- this file is a plain .test.js (no live infra),
-// never a .itest.js.
-//
-// What this buys that the per-module unit suites cannot: proof that the
-// steps, run together in their real combined order, actually leave the
-// database in a reconciled state (every OTHER user's data untouched, an
-// orphaned mlfeedback document untouched, no partial deletion left behind
-// on success) -- and proof that the idempotent-resumability CONTRACT the
-// design relies on (accountDeletionOrchestrator.js's module comment) holds
-// in practice: a simulated crash mid-run, followed by a second cycle,
-// finishes the job with no duplicate work and no leftover data.
 "use strict";
 
 const ORCHESTRATOR_PATH = "../Services/PrivacyServices/accountDeletionOrchestrator";
 const TIER_A_STEPS_PATH = "../Services/PrivacyServices/accountDeletionTierASteps";
 const TIER_B_STEPS_PATH = "../Services/PrivacyServices/accountDeletionTierBSteps";
 
-// A minimal, generic in-memory collection supporting exactly the query
-// shapes this pipeline's real code issues ($ne, $lte, $set updates, plain
-// equality) -- not a general Mongo emulator, deliberately just enough to
-// exercise real control flow against real, mutable, shared state.
 function matchesFilter(doc, filter) {
   return Object.entries(filter).every(([key, cond]) => {
     const val = key in doc ? doc[key] : null;
     if (cond !== null && typeof cond === "object" && !(cond instanceof Date)) {
       return Object.entries(cond).every(([op, opVal]) => {
         if (op === "$ne") return val !== opVal;
+        if (op === "$gt") return val != null && val > opVal;
         if (op === "$lte") return val != null && new Date(val).getTime() <= new Date(opVal).getTime();
         throw new Error(`Unsupported operator ${op} in test fake store`);
       });
     }
+    if (cond instanceof Date) return val instanceof Date && val.getTime() === cond.getTime();
     return val === cond;
   });
 }
@@ -50,6 +24,19 @@ function makeCollection(seedDocs) {
   const docs = seedDocs.map((d) => ({ ...d }));
   return {
     _docs: docs,
+    findOneAndUpdate: jest.fn(async (filter, update) => {
+      const doc = docs.find((item) => matchesFilter(item, filter));
+      if (!doc) return null;
+      Object.assign(doc, update.$set);
+      return { ...doc };
+    }),
+    findById: jest.fn((id) => {
+      const query = {
+        select: () => query,
+        lean: async () => docs.find((doc) => doc._id === id) || null,
+      };
+      return query;
+    }),
     deleteMany: jest.fn(async (filter = {}) => {
       const before = docs.length;
       for (let i = docs.length - 1; i >= 0; i--) {
@@ -84,33 +71,41 @@ function makeCollection(seedDocs) {
   };
 }
 
-// Every user-linked collection this pipeline touches, seeded fresh per
-// test. Two users ("user-1" purge-eligible, "user-2" not) plus one
-// orphaned (userId: null) mlfeedback document, so cross-user isolation and
-// the orphan-exclusion contract are both exercised on every run, not just
-// asserted in isolation.
+const exportPath = (token, format = "csv") =>
+  require("path").join(__dirname, "..", "generated-exports", `${token}.${format}`);
+const tokenA = "a".repeat(48);
+const tokenB = "b".repeat(48);
+
 function seedDatabase() {
   const collections = {
     UserModel: makeCollection([
       { _id: "user-1", email: "u1@example.com", deletionRequestedAt: new Date("2026-09-01"), deletionScheduledPurgeAt: new Date("2026-09-15") },
       { _id: "user-2", email: "u2@example.com", deletionRequestedAt: null, deletionScheduledPurgeAt: null },
     ]),
+    ImportSession: makeCollection([
+      ...["previewing", "committing", "committed", "expired"].map((status) => ({
+        _id: status, userId: "user-1", status, rows: [{ raw: ["2026-09-01", "Cafe", "125"] }],
+      })),
+      { _id: "other", userId: "user-2", status: "committed" },
+    ]),
+    ExportRequest: makeCollection([
+      { _id: "export1", userId: "user-1", status: "ready", format: "csv", downloadToken: tokenA, filePath: exportPath(tokenA) },
+      { _id: "export2", userId: "user-2", status: "ready", format: "csv", downloadToken: tokenB, filePath: exportPath(tokenB) },
+    ]),
+    NotificationPreference: makeCollection([{ userId: "user-1" }, { userId: "user-2" }]),
+    SiaPreference: makeCollection([{ userId: "user-1" }, { userId: "user-2" }]),
+    AiSummaryPreference: makeCollection([{ userId: "user-1" }, { userId: "user-2" }]),
     ExpenseModel: makeCollection([{ _id: "e1", userId: "user-1" }, { _id: "e2", userId: "user-2" }]),
     IncomeModel: makeCollection([{ _id: "i1", userId: "user-1" }, { _id: "i2", userId: "user-2" }]),
     BudgetModel: makeCollection([{ _id: "b1", userId: "user-1" }, { _id: "b2", userId: "user-2" }]),
-    // BUD-001 (I15) -- per-category allocations, a separate collection.
     CategoryBudgetModel: makeCollection([{ _id: "cb1", userId: "user-1" }, { _id: "cb2", userId: "user-2" }]),
     MlFeedbackModel: makeCollection([
       { _id: "f1", userId: "user-1" },
       { _id: "f2", userId: "user-2" },
-      { _id: "f3", userId: null }, // orphaned -- must survive every run
+      { _id: "f3", userId: null },
     ]),
     MerchantCategoryRule: makeCollection([{ _id: "m1", userId: "user-1" }, { _id: "m2", userId: "user-2" }]),
     RecurringExpenseModel: makeCollection([{ _id: "r1", userId: "user-1" }, { _id: "r2", userId: "user-2" }]),
-    // OCR-004 -- deleteReceiptsStep's own collection. storageKey is real
-    // per-doc data (deleteReceiptsStep reads it to call deleteReceiptObject
-    // per receipt before the deleteMany), unlike every other collection
-    // here where only userId/_id matter to the test.
     ReceiptModel: makeCollection([
       { _id: "rc1", userId: "user-1", storageKey: "sk-rc1" },
       { _id: "rc2", userId: "user-2", storageKey: "sk-rc2" },
@@ -152,26 +147,36 @@ function loadPipeline(collections) {
   jest.doMock("../models/DeviceToken", () => collections.DeviceToken);
   jest.doMock("../models/Receipt", () => collections.ReceiptModel);
   jest.doMock("../models/CategoryBudget", () => ({ CategoryBudgetModel: collections.CategoryBudgetModel }));
-  // deleteReceiptsStep's only external-I/O dependency -- the GridFS blob
-  // delete itself is receiptStorageAdapter.js's own suite's job to cover,
-  // not this reconciliation test's; here it only needs to be called
-  // without throwing so the real per-receipt loop and the trailing
-  // Receipt.deleteMany both execute against the fake collection above.
-  jest.doMock("../Services/ReceiptServices/receiptStorageAdapter", () => ({
-    deleteReceiptObject: jest.fn(async () => {}),
-  }));
-  // Redis-backed caches are irrelevant to reconciliation/recovery -- no-op
-  // stubs, exactly as clearCachesStep's own suite already covers their
-  // wiring directly.
+  jest.doMock("../models/ImportSession", () => collections.ImportSession);
+  jest.doMock("../models/ExportRequest", () => collections.ExportRequest);
+  jest.doMock("../models/NotificationPreference", () => collections.NotificationPreference);
+  jest.doMock("../models/SiaPreference", () => collections.SiaPreference);
+  jest.doMock("../models/AiSummaryPreference", () => collections.AiSummaryPreference);
+  const unlink = jest.fn(async () => {});
+  const deleteReceiptObject = jest.fn(async () => {});
+  const runWithLease = jest.fn(async (_job, _ttl, fn) => {
+    await fn(heldLease);
+    return { ran: true };
+  });
+  jest.doMock("fs/promises", () => ({ unlink }));
+  jest.doMock("../utils/jobLease", () => ({ runWithLease }));
+  jest.doMock("../Services/ReceiptServices/receiptStorageAdapter", () => ({ deleteReceiptObject }));
   jest.doMock("../utils/expenseCache", () => ({ clearUserExpenseCache: jest.fn(async () => {}) }));
   jest.doMock("../cache/reportCache", () => ({ invalidate: jest.fn(async () => {}) }));
 
+  jest.doMock("../Services/AuthServices/security.service", () => ({ emitAuthAuditEvent: jest.fn() }));
+  const { cancelDeletion } = require("../Controllers/AuthControllers/accountDeletion");
   const { runAccountDeletionPurge } = require(ORCHESTRATOR_PATH);
   const { TIER_A_STEPS } = require(TIER_A_STEPS_PATH);
   const { TIER_B_STEPS } = require(TIER_B_STEPS_PATH);
   const steps = [...TIER_A_STEPS, ...TIER_B_STEPS];
 
-  return { runAccountDeletionPurge, steps };
+  async function cancel() {
+    const res = { status: jest.fn().mockReturnThis(), json: jest.fn() };
+    await cancelDeletion({ userId: "user-1" }, res);
+    return { status: res.status.mock.calls[0][0], body: res.json.mock.calls[0][0] };
+  }
+  return { runAccountDeletionPurge, steps, cancel, unlink, deleteReceiptObject, runWithLease };
 }
 
 const heldLease = { isHeld: () => true };
@@ -179,6 +184,123 @@ const heldLease = { isHeld: () => true };
 afterEach(() => {
   jest.resetModules();
   jest.restoreAllMocks();
+});
+
+describe("cancellation and the scheduled purge", () => {
+  afterEach(() => jest.useRealTimers());
+
+  test("a cancelled request from a stale batch cannot delete data or a replacement request", async () => {
+    jest.useFakeTimers().setSystemTime(new Date("2026-09-14"));
+    const collections = seedDatabase();
+    const { runAccountDeletionPurge, steps, cancel } = loadPipeline(collections);
+    const user = collections.UserModel._docs[0];
+    const stale = { ...user };
+    expect(await cancel()).toMatchObject({ status: 200 });
+    for (const reschedule of [false, true]) {
+      if (reschedule) {
+        user.deletionRequestedAt = new Date("2026-09-18");
+        user.deletionScheduledPurgeAt = new Date("2026-10-02");
+      }
+      collections.UserModel.find.mockReturnValueOnce({
+        select() { return this; },
+        lean: async () => [stale],
+      });
+      const results = await runAccountDeletionPurge({ steps, lease: heldLease, now: new Date("2026-09-20") });
+      expect(results).toEqual([]);
+      expect(collections.ExpenseModel.deleteMany).not.toHaveBeenCalled();
+      expect(collections.RefreshSession.updateMany).not.toHaveBeenCalled();
+    }
+  });
+
+  test("at the deadline cancellation fails even before the worker starts", async () => {
+    jest.useFakeTimers().setSystemTime(new Date("2026-09-15"));
+    const collections = seedDatabase();
+    const { cancel } = loadPipeline(collections);
+    expect(await cancel()).toMatchObject({ status: 409, body: { code: "DELETION_WINDOW_CLOSED" } });
+    expect(collections.UserModel._docs[0].deletionRequestedAt).toBeTruthy();
+  });
+
+  test("once claimed, even a delayed pre-deadline cancellation cannot succeed", async () => {
+    jest.useFakeTimers().setSystemTime(new Date("2026-09-14"));
+    const collections = seedDatabase();
+    const { runAccountDeletionPurge, steps, cancel } = loadPipeline(collections);
+    let response;
+    const observe = { name: "observe", run: async () => { response = await cancel(); } };
+    const results = await runAccountDeletionPurge({
+      steps: [observe, ...steps], lease: heldLease, now: new Date("2026-09-15"),
+    });
+    expect(response).toMatchObject({ status: 409, body: { code: "DELETION_WINDOW_CLOSED" } });
+    expect(results[0].ok).toBe(true);
+  });
+});
+
+describe("account purge covers imported rows, generated files and preferences", () => {
+  function scenario() {
+    const db = seedDatabase();
+    const pipeline = loadPipeline(db);
+    const run = async () => (await pipeline.runAccountDeletionPurge({
+      steps: pipeline.steps, lease: heldLease, now: new Date("2026-09-20"),
+    }))[0];
+    return { ...pipeline, db, run };
+  }
+
+  test("cleans every session state and only the selected user's files and preferences", async () => {
+    const { db, run, unlink, deleteReceiptObject } = scenario();
+    db.ExportRequest._docs.push(
+      { _id: "sync", userId: "user-1", status: "ready", filePath: null },
+      { _id: "waiting", userId: "user-1", status: "queued" },
+      { _id: "expired", userId: "user-1", status: "expired" }
+    );
+    expect(await run()).toMatchObject({ ok: true });
+    for (const model of [db.ImportSession, db.ExportRequest, db.NotificationPreference, db.SiaPreference, db.AiSummaryPreference]) {
+      expect(model._docs.map((doc) => doc.userId)).toEqual(["user-2"]);
+    }
+    expect(unlink.mock.calls).toEqual([[exportPath(tokenA)]]);
+    expect(deleteReceiptObject.mock.calls).toEqual([["sk-rc1"]]);
+  });
+
+  test("receipt storage failure preserves the pointer and user until the next run", async () => {
+    const { db, run, deleteReceiptObject } = scenario();
+    deleteReceiptObject.mockRejectedValueOnce(new Error("temporary storage error"));
+    expect(await run()).toMatchObject({ ok: false, failedStep: "delete-receipts" });
+    expect(db.UserModel._docs.some((doc) => doc._id === "user-1")).toBe(true);
+    expect(db.ReceiptModel._docs[0].storageKey).toBe("sk-rc1");
+    expect(await run()).toMatchObject({ ok: true });
+    expect(deleteReceiptObject.mock.calls).toEqual([["sk-rc1"], ["sk-rc1"]]);
+    expect(db.UserModel._docs.map((doc) => doc._id)).toEqual(["user-2"]);
+  });
+
+  test("file failure keeps export metadata and an already removed file is safe on retry", async () => {
+    const { db, run, unlink } = scenario();
+    unlink.mockRejectedValueOnce(Object.assign(new Error("busy"), { code: "EBUSY" }))
+      .mockRejectedValueOnce(Object.assign(new Error("already gone"), { code: "ENOENT" }));
+    expect(await run()).toMatchObject({ ok: false, failedStep: "delete-export-requests" });
+    expect(db.UserModel._docs).toHaveLength(2);
+    expect(db.ExportRequest._docs[0].filePath).toBe(exportPath(tokenA));
+    expect(await run()).toMatchObject({ ok: true });
+    expect(unlink.mock.calls).toEqual([[exportPath(tokenA)], [exportPath(tokenA)]]);
+    expect(db.ExportRequest._docs.map((doc) => doc.userId)).toEqual(["user-2"]);
+  });
+
+  test("a mismatched stored path cannot remove another export", async () => {
+    const { db, run, unlink } = scenario();
+    db.ExportRequest._docs[0].filePath = exportPath(tokenB);
+    expect(await run()).toMatchObject({ ok: false, failedStep: "delete-export-requests" });
+    expect(unlink).not.toHaveBeenCalled();
+    expect(db.UserModel._docs).toHaveLength(2);
+  });
+
+  test("defers an active export and retries a crashed write using its generated filename", async () => {
+    const { db, run, unlink, runWithLease } = scenario();
+    Object.assign(db.ExportRequest._docs[0], { status: "processing", filePath: null, format: "json" });
+    runWithLease.mockResolvedValueOnce({ ran: false });
+    expect(await run()).toMatchObject({ ok: false, failedStep: "delete-export-requests" });
+    expect(runWithLease.mock.calls[0][0]).toBe("exportGeneration");
+    expect(db.ExportRequest._docs).toHaveLength(2);
+    expect(unlink).not.toHaveBeenCalled();
+    expect(await run()).toMatchObject({ ok: true });
+    expect(unlink.mock.calls).toEqual([[exportPath(tokenA, "json")]]);
+  });
 });
 
 describe("PRV-001-T07 reconciliation -- a clean successful run", () => {
@@ -190,10 +312,6 @@ describe("PRV-001-T07 reconciliation -- a clean successful run", () => {
 
     expect(results).toEqual([{ userId: "user-1", ok: true, completed: steps.map((s) => s.name), failedStep: null, error: null }]);
 
-    // Reconciliation: user-1 is gone from every DELETE-based collection,
-    // including `users` itself, deleted last. RefreshSession is the one
-    // exception -- revokeSessionsStep REVOKES (sets revokedAt), it does
-    // not delete the session document, so it is checked separately below.
     const deleteBasedCollections = { ...collections };
     delete deleteBasedCollections.RefreshSession;
     for (const col of Object.values(deleteBasedCollections)) {
@@ -201,20 +319,14 @@ describe("PRV-001-T07 reconciliation -- a clean successful run", () => {
       expect(stillOwnedByUser1).toBe(false);
     }
 
-    // Isolation: user-2's data in every collection is completely untouched.
     expect(collections.ExpenseModel._docs.find((d) => d._id === "e2")).toBeDefined();
     expect(collections.UserModel._docs.find((d) => d._id === "user-2")).toBeDefined();
     expect(collections.RefreshSession._docs.find((d) => d._id === "rs2")).toMatchObject({ revokedAt: null });
     expect(collections.DeviceToken._docs.find((d) => d._id === "dt2")).toBeDefined();
 
-    // Orphan exclusion: the userId:null mlfeedback document survives even
-    // though user-1's own feedback document was deleted.
+    // Feedback with no user ID must survive deletion.
     expect(collections.MlFeedbackModel._docs.map((d) => d._id)).toEqual(["f2", "f3"]);
 
-    // Tier A actually took effect, not just "ran without throwing": the
-    // session was REVOKED (still present, revokedAt now set -- see
-    // Services/AuthServices/session.service.js's revokeAllSessions, an
-    // updateMany, not a delete) and the device token DELETED.
     const rs1 = collections.RefreshSession._docs.find((d) => d._id === "rs1");
     expect(rs1).toBeDefined();
     expect(rs1.revokedAt).not.toBeNull();
@@ -223,7 +335,6 @@ describe("PRV-001-T07 reconciliation -- a clean successful run", () => {
 
   test("a user not yet past their grace period, or with no pending deletion, is never touched", async () => {
     const collections = seedDatabase();
-    // Make user-2 ALSO technically "requested" but not yet due.
     collections.UserModel._docs[1].deletionRequestedAt = new Date("2026-09-19");
     collections.UserModel._docs[1].deletionScheduledPurgeAt = new Date("2026-10-03");
     const { runAccountDeletionPurge, steps } = loadPipeline(collections);
@@ -240,8 +351,7 @@ describe("PRV-001-T07 recovery -- a crash mid-run is safely resumed", () => {
     const collections = seedDatabase();
     const { runAccountDeletionPurge, steps } = loadPipeline(collections);
 
-    // Simulate a crash/transient failure exactly at delete-notifications --
-    // a step roughly in the middle of the combined Tier A + Tier B list.
+    // Simulate a crash partway through cleanup.
     const failingIndex = steps.findIndex((s) => s.name === "delete-notifications");
     expect(failingIndex).toBeGreaterThan(0);
     expect(failingIndex).toBeLessThan(steps.length - 1);
@@ -255,7 +365,6 @@ describe("PRV-001-T07 recovery -- a crash mid-run is safely resumed", () => {
       },
     };
 
-    // --- Cycle 1: fails partway through ---
     const firstRun = await runAccountDeletionPurge({ steps, lease: heldLease, now: new Date("2026-09-20") });
     expect(firstRun).toEqual([{
       userId: "user-1",
@@ -265,28 +374,17 @@ describe("PRV-001-T07 recovery -- a crash mid-run is safely resumed", () => {
       error: "simulated crash",
     }]);
 
-    // Steps BEFORE the failure really did take effect (not a no-op that
-    // merely didn't throw): the session was revoked and the device token
-    // deleted.
     const rs1AfterCrash = collections.RefreshSession._docs.find((d) => d._id === "rs1");
     expect(rs1AfterCrash).toBeDefined();
     expect(rs1AfterCrash.revokedAt).not.toBeNull();
     expect(collections.DeviceToken._docs.find((d) => d._id === "dt1")).toBeUndefined();
-    // Steps AT/AFTER the failure did NOT run.
     expect(collections.Notification._docs.find((d) => d._id === "n1")).toBeDefined();
     expect(collections.UserModel._docs.find((d) => d._id === "user-1")).toBeDefined();
 
-    // --- Cycle 2: the transient failure is gone; resumed from the top ---
     shouldFail = false;
     const secondRun = await runAccountDeletionPurge({ steps, lease: heldLease, now: new Date("2026-09-21") });
     expect(secondRun).toEqual([{ userId: "user-1", ok: true, completed: steps.map((s) => s.name), failedStep: null, error: null }]);
 
-    // Idempotency proven, not assumed: re-running revokeSessionsStep against
-    // an ALREADY-revoked session did not error (updateMany matching zero
-    // rows is a no-op, not a failure), and every delete-based collection is
-    // now clean for user-1 -- full reconciliation reached via two cycles
-    // instead of one, which is exactly the resumability contract
-    // accountDeletionOrchestrator.js documents.
     const deleteBasedCollectionsAfter = { ...collections };
     delete deleteBasedCollectionsAfter.RefreshSession;
     for (const col of Object.values(deleteBasedCollectionsAfter)) {

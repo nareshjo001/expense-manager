@@ -1,7 +1,7 @@
-// Centralized query-key factory so components never hand-write cache keys.
 export const queryKeys = {
   reports: {
     all: ["reports"],
+    monthly: (month) => [...queryKeys.reports.all, month],
   },
 
   expenses: {
@@ -17,20 +17,19 @@ export const queryKeys = {
 
   budgets: {
     all: ["budgets"],
-    // BUD-001-T05 -- per-month category-budget summaries. Nested under
-    // budgets.all so the expense/total-budget mutations that already
-    // invalidate ["budgets"] also refresh category spend and status.
+    history: (month) => [...queryKeys.budgets.all, "history", month],
     categoryAll: () => [...queryKeys.budgets.all, "category"],
     category: (month) => [...queryKeys.budgets.categoryAll(), month],
+    categorySummary: (month, day) => [
+      ...queryKeys.budgets.category(month),
+      month === day.slice(0, 7) ? day : day.slice(0, 7),
+    ],
   },
 
-  // CAT-001 -- saved merchant category rules.
   merchantRules: {
     all: ["merchantRules"],
   },
 
-  // REC-002-T05 / REC-003 -- recurring-definition lifecycle management (list/detail)
-  // and upcoming recurring projection.
   recurring: {
     all: ["recurring"],
     lists: () => [...queryKeys.recurring.all, "list"],
@@ -42,55 +41,29 @@ export const queryKeys = {
     detail: (id) => [...queryKeys.recurring.all, "detail", id],
   },
 
-  // NOT-003-T02 -- notification type/quiet-hours preferences. One document
-  // per user, so no list/detail split like recurring -- just a single key.
   notificationPreferences: {
     all: ["notificationPreferences"],
   },
 
-  // DAT-004 -- past/queued/ready export requests. One list per user (no
-  // detail split needed today -- polling re-runs this same "lists" query
-  // rather than reading a separate per-request cache entry), following the
-  // same lists()/detail() shape recurring/expenses already use so a future
-  // per-request cache entry could slot in without restructuring this file.
   exports: {
     all: ["exports"],
     lists: () => [...queryKeys.exports.all, "list"],
   },
 
-  // AI-001-T06 -- opt-in + regeneration-usage state for the monthly AI
-  // summary. One document per user, so just a single key, same shape as
-  // notificationPreferences above. The generated summary itself is never
-  // cached under a query key (no GET endpoint for it) -- only the
-  // preference/regeneration state is.
   aiSummary: {
     all: ["aiSummary"],
     preference: () => [...queryKeys.aiSummary.all, "preference"],
+    monthlyPreference: (month) => [...queryKeys.aiSummary.preference(), month],
   },
 
-  // OCR-004 -- persisted receipt inbox (upload image + OCR-extracted
-  // fields, review status, and expense link). list(filters) keeps each
-  // reviewStatus/linked filter combination in its own cache entry, and
-  // detail(id) backs the single-receipt view -- same lists()/list(filters)/
-  // detail(id) shape expenses/recurring already use.
   receipts: {
     all: ["receipts"],
     lists: () => [...queryKeys.receipts.all, "list"],
     list: (filters) => [...queryKeys.receipts.lists(), filters],
     detail: (id) => [...queryKeys.receipts.all, "detail", id],
-    // OCR-005 -- possible duplicate candidates for a single receipt, kept
-    // separate from detail(id) so a duplicate-decision mutation can
-    // invalidate just this without forcing a refetch of every other
-    // detail-view consumer, same per-concern key split lists()/detail()
-    // already follow.
     duplicates: (id) => [...queryKeys.receipts.all, "duplicates", id],
   },
 
-  // IMP-001 -- CSV bulk import sessions. list() is the lightweight session
-  // history (no `rows`); detail(id) is the single session's full preview
-  // (with `rows`), kept separate so a row-decision/commit refetch on one
-  // session doesn't force a refetch of the whole history list, same
-  // list()/detail(id) split queryKeys.receipts above already follows.
   imports: {
     all: ["imports"],
     list: () => [...queryKeys.imports.all, "list"],
@@ -99,22 +72,15 @@ export const queryKeys = {
 
   income: {
     all: ["income"],
-    list: (period) => [...queryKeys.income.all, "list", period ?? "all"],
-    summary: (period) => [
-      ...queryKeys.income.all,
-      "summary",
-      period,
-    ],
-    insights: (period) => [
-      ...queryKeys.income.all,
-      "insights",
-      period,
-    ],
+    list: (period, start) => period
+      ? [...queryKeys.income.all, "list", period, start]
+      : [...queryKeys.income.all, "list", "all"],
+    summary: (period, start) => [...queryKeys.income.all, "summary", period, start],
+    insights: (period, day) => [...queryKeys.income.all, "insights", period, day],
   },
 
   sia: {
     all: ["sia"],
-    // Batch 3E: runtime availability (GET /sia/status). A stable, argument-
     status: () => [...queryKeys.sia.all, "status"],
     sessions: {
       all: () => [...queryKeys.sia.all, "sessions"],
@@ -125,7 +91,6 @@ export const queryKeys = {
         sessionId,
       ],
     },
-    // SIA-001-T06 -- per-user SIA enable/disable preference.
     preference: () => [...queryKeys.sia.all, "preference"],
   },
 

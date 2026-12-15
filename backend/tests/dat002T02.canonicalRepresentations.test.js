@@ -20,6 +20,7 @@
 // convention is "MMM YYYY", not "YYYY-MM" as the pre-T01 feature doc had
 // assumed.
 "use strict";
+process.env.APP_TIME_ZONE = "Asia/Kolkata";
 
 const {
   MONTH_ABBREVIATIONS,
@@ -43,18 +44,16 @@ describe("utils/monthKeyNormalization -- the single canonical definition", () =>
     expect(buildMonthKeyFromParts(undefined, 1)).toBeNull();
   });
 
-  test("getMonthKey(date) matches what Date.prototype.toLocaleString('default', {month:'short',year:'numeric'}) itself produces -- verified live, not assumed, since this is the exact behavior-preservation claim the refactor depends on", () => {
-    const cases = [
-      new Date(2025, 0, 1),
-      new Date(2025, 5, 15),
-      new Date(2025, 11, 31),
-      new Date(2026, 1, 28),
-      new Date(2026, 8, 21),
-    ];
-    for (const date of cases) {
-      const viaLocale = date.toLocaleString("default", { month: "short", year: "numeric" });
-      expect(sharedGetMonthKey(date)).toBe(viaLocale);
-    }
+  test("getMonthKey uses canonical storage keys regardless of the host locale", () => {
+    // Some locales abbreviate September as "Sept". Stored keys always use "Sep".
+    const months = "Jan Feb Mar Apr May Jun Jul Aug Sep Oct Nov Dec".split(" ");
+    months.forEach((month, index) => {
+      expect(sharedGetMonthKey(new Date(2026, index, 21))).toBe(`${month} 2026`);
+    });
+    expect(sharedGetMonthKey(new Date(2025, 0, 1))).toBe("Jan 2025");
+    expect(sharedGetMonthKey(new Date(2025, 5, 15))).toBe("Jun 2025");
+    expect(sharedGetMonthKey(new Date(2025, 11, 31))).toBe("Dec 2025");
+    expect(sharedGetMonthKey(new Date(2026, 1, 28))).toBe("Feb 2026");
   });
 
   test("parseMonthKey round-trips every buildMonthKeyFromParts output", () => {
@@ -154,7 +153,7 @@ describe("Services/BudgetServices/budget.service.js -- getMonthKey/getMonthAncho
 
   test("getMonthAnchorFromKey('Jan 2026') returns the first instant of that month", () => {
     const anchor = getMonthAnchorFromKey("Jan 2026");
-    expect(anchor).toEqual(new Date(2026, 0, 1));
+    expect(anchor).toEqual(new Date("2026-01-01T00:00:00+05:30"));
   });
 
   test("getMonthAnchorFromKey returns null for a malformed key -- same as before this refactor", () => {

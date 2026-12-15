@@ -8,8 +8,8 @@ function buildAudioUpload() {
   return multer({
     storage: multer.memoryStorage(),
     limits: {
-      // SIA_STT_MAX_BYTES (default 5242880) -- the size ceiling for the
-      fileSize: config.sttMaxBytes,
+      // Multer 2.5 includes the limit. Keep the original exclusive ceiling.
+      fileSize: Math.ceil(config.sttMaxBytes) - 1,
       files: 1,
     },
   });

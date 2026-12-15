@@ -1,9 +1,3 @@
-// REC-002-T05 -- recurring-definition management screen (list, status
-// badges, pause/resume/end, edit). Same hook-mocking pattern as
-// MerchantRules.test.js -- mock the query/mutation hooks directly rather
-// than standing up a real QueryClientProvider, since this component's own
-// logic (what it renders per status, what it calls with what arguments) is
-// the thing under test, not TanStack Query itself.
 import React from "react";
 import { render, screen, fireEvent } from "@testing-library/react";
 import RecurringManagement from "./RecurringManagement";
@@ -68,6 +62,19 @@ function setupMutations({
 
 afterEach(() => {
   jest.clearAllMocks();
+});
+
+test.each([
+  ["2026-12-01", "Next due 1 Dec 2026"],
+  [null, "No further payments"],
+])("renders the next payable day instead of a skipped date (%s)", (nextPaymentDay, expected) => {
+  useRecurringDefinitionsQuery.mockReturnValue({
+    isLoading: false, isError: false,
+    data: { success: true, data: [definition({ nextPaymentDay })] },
+  });
+  setupMutations();
+  render(<RecurringManagement />);
+  expect(screen.getByText(expected)).toBeInTheDocument();
 });
 
 describe("RecurringManagement -- loading/error/empty states", () => {
@@ -256,6 +263,26 @@ describe("RecurringManagement -- actions", () => {
       }),
       expect.any(Object)
     );
+  });
+
+  it.each([false, true])("keeps the draft across posting, deliberate reschedule = %s", reschedule => {
+    const load = nextDueDate => useRecurringDefinitionsQuery.mockReturnValue({
+      data: { success: true, data: [definition({ nextDueDate })] },
+    });
+    load("2027-01-01T00:00:00.000Z");
+    const { editMutate } = setupMutations();
+    const { rerender } = render(<RecurringManagement />);
+    fireEvent.click(screen.getByRole("button", { name: /^edit$/i }));
+    fireEvent.change(screen.getByLabelText(/^name$/i), { target: { value: "New rent" } });
+    const input = screen.getByLabelText(/next due date/i);
+    if (reschedule) fireEvent.change(input, { target: { value: "2027-03-01" } });
+    load("2027-02-01T00:00:00.000Z");
+    rerender(<RecurringManagement />);
+    expect(input).toHaveValue(reschedule ? "2027-03-01" : "2027-02-01");
+    fireEvent.click(screen.getByRole("button", { name: /save changes/i }));
+    const { updates } = editMutate.mock.calls[0][0];
+    expect(updates.expenseName).toBe("New rent");
+    expect(updates.nextDueDate).toBe(reschedule ? "2027-03-01T00:00:00.000Z" : undefined);
   });
 
   it("canceling the edit form discards changes without calling the mutation", () => {

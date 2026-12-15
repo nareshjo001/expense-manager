@@ -1,6 +1,6 @@
 "use strict";
 
-// Md). synchronizeAfterMutation() after EVERY expense (and total-budget) mutation, for every user -- so the common case ("this user has no cat.
+const { calendarParts } = require("../../utils/appCalendar");
 
 const mongoose = require("mongoose");
 const { CategoryBudgetModel } = require("../../models/CategoryBudget");
@@ -17,18 +17,14 @@ const { logEvent } = require("../../utils/logger");
 
 const LOG_SCOPE = "category-budget-alert";
 const FEATURE = "BUD-001";
-const PUSH_RETRY_DELAY_MS = 5 * 60 * 1000; // same as cron/recurringJob.js
+const PUSH_RETRY_DELAY_MS = 5 * 60 * 1000;
 const MONGOOSE_CONNECTED = 1;
 
-// Fixed English names rather than toLocaleString(), so the copy does not
-// depend on the server's ICU/locale build.
 const MONTH_NAMES = Object.freeze([
   "January", "February", "March", "April", "May", "June",
   "July", "August", "September", "October", "November", "December",
 ]);
 
-// Never logs amounts or category names -- ids, month, level and reason
-// codes only.
 function log(event, { level = "info", userId, month, alertLevel, reason, pushStatus, count } = {}) {
   logEvent({
     level,
@@ -48,15 +44,13 @@ function errorReason(err) {
   return (err && typeof err.name === "string" && err.name) || "Error";
 }
 
-// "September", or "September 2025" when the month is not in `now`'s year.
 function monthLabel(month, now) {
   const [year, monthNumber] = month.split("-").map(Number);
   const name = MONTH_NAMES[monthNumber - 1];
-  return year === now.getFullYear() ? name : `${name} ${year}`;
+  return year === calendarParts(now).year ? name : `${name} ${year}`;
 }
 
-// Deliberately no rupee amounts (financial data minimization: push preview
-// modes can put the body on a lock screen).
+// Keep financial amounts off lock screens.
 function buildMessage({ category, month, alertLevel, utilization, now }) {
   const label = monthLabel(month, now);
   const title = `Budget alert: ${category}`;
@@ -77,8 +71,6 @@ function distinctMonths(dates) {
   return [...months];
 }
 
-// Mirrors cron/recurringJob.js: sent / suppressed (terminal, never retried)
-// / failed (queued for cron/retryPush.js, which re-applies the type gate).
 function pushStatusUpdate(pushResult) {
   if (pushResult && pushResult.success) return { pushStatus: "sent" };
   if (pushResult && pushResult.suppressed) return { pushStatus: "suppressed" };
@@ -89,7 +81,6 @@ function pushStatusUpdate(pushResult) {
   };
 }
 
-// SynchronizeAfterMutation) goes through.
 function loadNotifier() {
   const Notification = require("../../models/Notification");
   const { sendPush } = require("../push.service");
@@ -119,8 +110,6 @@ async function notify({ userId, allocation, month, alertLevel, utilization, now 
       type: notification.type,
     });
   } catch (_err) {
-    // The notification row exists; a thrown send is recorded as a failed
-    // push so retryPush.js picks it up, exactly like a { success: false }.
     pushResult = { success: false };
   }
 
@@ -134,7 +123,7 @@ async function evaluateMonth({ userId, month, now, summary }) {
     .select("_id category amountMinor lastAlertLevel")
     .lean();
 
-  // The hot path: no allocations, no aggregation.
+  // Skip aggregation when the month has no allocations.
   if (!allocations || allocations.length === 0) return;
 
   summary.evaluatedMonths.push(month);
@@ -150,8 +139,7 @@ async function evaluateMonth({ userId, month, now, summary }) {
     if (alertLevel <= previousLevel) continue;
 
     try {
-      // `$not: { $gte }` also matches a missing/null lastAlertLevel, which a
-      // plain `$lt` would silently skip.
+      // Include categories that have never triggered an alert.
       const claim = await CategoryBudgetModel.updateOne(
         {
           _id: allocation._id,
@@ -176,8 +164,6 @@ async function evaluateMonth({ userId, month, now, summary }) {
   }
 }
 
-// Returns { evaluatedMonths, notified: [{ month, category, level }], errors,
-// skipped }. Never throws.
 async function evaluateCategoryBudgetAlerts({ userId, dates = [], now = new Date() } = {}) {
   const summary = { evaluatedMonths: [], notified: [], errors: [], skipped: null };
 
@@ -189,14 +175,12 @@ async function evaluateCategoryBudgetAlerts({ userId, dates = [], now = new Date
 
     const today = now instanceof Date && !Number.isNaN(now.getTime()) ? now : new Date();
     const thisMonth = currentMonth(today);
-    // I14 scope: the CURRENT month only.
     const months = distinctMonths(dates).filter((month) => month === thisMonth);
     if (months.length === 0) {
       summary.skipped = "no_eligible_months";
       return summary;
     }
 
-    // With the connection down, Mongoose would BUFFER these queries (up to bufferTimeoutMS) on the expense-write path.
     if (!mongoose.connection || mongoose.connection.readyState !== MONGOOSE_CONNECTED) {
       summary.skipped = "db_unavailable";
       log("skipped", { level: "warn", userId, reason: summary.skipped });
@@ -221,7 +205,6 @@ async function evaluateCategoryBudgetAlerts({ userId, dates = [], now = new Date
 
 module.exports = {
   evaluateCategoryBudgetAlerts,
-  // Exported for tests.
   buildMessage,
   distinctMonths,
 };

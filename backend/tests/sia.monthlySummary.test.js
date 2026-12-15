@@ -1,13 +1,10 @@
 "use strict";
 
-// AI-001-T02 -- unit tests for the template-only baseline monthly summary
-// (backend/sia/monthlySummaryService.js). Pure function of a report
-// object -- no database, no Express app, no LLM/provider call.
-
 const { buildMonthlySummary } = require("../sia/monthlySummaryService");
+const { CURRENT_REPORT_VERSION } = require("../analytics/reportContractVersion");
 
 const fullReport = {
-  metadata: { version: 10, reportPeriod: { month: 9, year: 2026 } },
+  metadata: { version: CURRENT_REPORT_VERSION, reportPeriod: { month: 9, year: 2026 } },
   summary: { totalSpent: 45230.5, transactionCount: 62, dailyAverage: 1959.15 },
   spending: {
     hasData: true,
@@ -104,7 +101,7 @@ describe("buildMonthlySummary -- full report", () => {
   test("always marks itself as the non-LLM fallback and carries the report's contract version", () => {
     expect(result.isFallback).toBe(true);
     expect(result.hasData).toBe(true);
-    expect(result.contractVersion).toBe(10);
+    expect(result.contractVersion).toBe(CURRENT_REPORT_VERSION);
   });
 
   test("resolves the period label from metadata.reportPeriod", () => {
@@ -130,7 +127,7 @@ describe("buildMonthlySummary -- full report", () => {
     expect(result.citedFacts.length).toBeGreaterThan(0);
     result.citedFacts.forEach((fact) => {
       expect(fact.value).toBeDefined();
-      expect(fact.contractVersion).toBe(10);
+      expect(fact.contractVersion).toBe(CURRENT_REPORT_VERSION);
       expect(typeof fact.factId).toBe("string");
     });
   });

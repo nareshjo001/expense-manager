@@ -1,4 +1,3 @@
-// Remediation Workstream B -- income edit/delete report/cache
 "use strict";
 
 const SCHEMAS_PATH = "../config/Schemas";
@@ -28,12 +27,12 @@ afterEach(() => {
   jest.restoreAllMocks();
 });
 
-function loadEditIncome({ updatedDoc }) {
+function loadEditIncome({ updatedDoc, useIncomeSchema = false }) {
   jest.resetModules();
 
   jest.doMock(SCHEMAS_PATH, () => ({
     UserModel: { findById: jest.fn(async (id) => ({ _id: id })) },
-    IncomeModel: {
+    IncomeModel: useIncomeSchema ? jest.requireActual(SCHEMAS_PATH).IncomeModel : {
       findOneAndUpdate: jest.fn(async () => updatedDoc),
     },
   }));
@@ -73,6 +72,58 @@ function loadDeleteIncome({ deletedDoc }) {
   const { deleteIncome } = require(DELETE_INCOME_PATH);
   return { deleteIncome, synchronizeAfterMutationMock, reserveMock, abandonMock };
 }
+
+describe("Income edit amounts through validation and the Mongoose update hook", () => {
+  const flag = "MONEY_MINOR_DUAL_WRITE_ENABLED";
+  const previous = process.env[flag];
+
+  afterEach(() => {
+    if (previous === undefined) delete process.env[flag];
+    else process.env[flag] = previous;
+  });
+
+  it.each([
+    ["125.25", "true", 12525],
+    [125.25, "true", 12525],
+    ["125.25", "false", 10000],
+  ])("edits %j with dual writing set to %s", async (newAmount, enabled, expectedMinor) => {
+    process.env[flag] = enabled;
+    const { editIncome, synchronizeAfterMutationMock } = loadEditIncome({ useIncomeSchema: true });
+    const { IncomeModel } = require(SCHEMAS_PATH);
+    const { editIncomeValidation } = require("../Middlewares/AuthValidation");
+    const stored = { _id: INCOME_ID, userId: USER_ID, incomeAmount: 100, incomeAmountMinor: 10000 };
+
+    // Intercept writes only so list reads exercise the real code.
+    const write = jest.spyOn(IncomeModel.collection, "findOneAndUpdate")
+      .mockImplementation(async (filter, update) => {
+        if (String(filter._id) !== stored._id || String(filter.userId) !== stored.userId) return null;
+        Object.assign(stored, update.$set);
+        return { ...stored };
+      });
+    const req = { userId: USER_ID, body: { incomeId: INCOME_ID, newAmount, incomeAmountMinor: 999 } };
+    const res = mockRes();
+    const next = jest.fn();
+    editIncomeValidation(req, res, next);
+    expect(next).toHaveBeenCalledTimes(1);
+    await editIncome(req, res);
+
+    expect(res.status).toHaveBeenCalledWith(200);
+    expect(write).toHaveBeenCalledTimes(1);
+    expect(stored).toMatchObject({ incomeAmount: 125.25, incomeAmountMinor: expectedMinor });
+    expect(synchronizeAfterMutationMock).toHaveBeenCalledTimes(1);
+  });
+
+  it("rejects invalid amounts before the controller runs", () => {
+    const { editIncomeValidation } = require("../Middlewares/AuthValidation");
+    for (const newAmount of ["", "0", "-1", "125abc", null, undefined]) {
+      const res = mockRes();
+      const next = jest.fn();
+      editIncomeValidation({ body: { incomeId: INCOME_ID, newAmount } }, res, next);
+      expect(res.status).toHaveBeenCalledWith(400);
+      expect(next).not.toHaveBeenCalled();
+    }
+  });
+});
 
 describe("Remediation Workstream B: editIncome report/cache synchronization", () => {
   it("10. a successful edit reserves before the write and refreshes the report after", async () => {

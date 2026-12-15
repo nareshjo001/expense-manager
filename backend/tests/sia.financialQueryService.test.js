@@ -49,6 +49,11 @@ function runGroup(docs, groupStage) {
       const [op, arg] = Object.entries(expr)[0];
       if (op === "$sum") {
         if (arg === 1) out[field] = group.__docs.length;
+        else if (arg.$trunc) {
+          // Simulate the per-row decimal conversion in expenseTotalStages.
+          const { toMinorUnits } = require("../utils/money");
+          out[field] = group.__docs.reduce((sum, d) => sum + toMinorUnits(d.expenseAmount), 0);
+        }
         else if (typeof arg === "string" && arg.startsWith("$")) {
           out[field] = group.__docs.reduce((sum, d) => sum + (Number(d[arg.slice(1)]) || 0), 0);
         }
@@ -64,6 +69,10 @@ function runAggregatePipeline(docs, pipeline) {
   for (const stage of pipeline) {
     if (stage.$match) current = runMatch(current, stage.$match);
     else if (stage.$group) current = runGroup(current, stage.$group);
+    else if (stage.$addFields) {
+      const [, divisor] = stage.$addFields.total.$toDouble.$divide;
+      current = current.map(row => ({ ...row, total: row.total / divisor }));
+    }
     else if (stage.$sort) {
       const [[field, dir]] = Object.entries(stage.$sort);
       current = current.slice().sort((a, b) => (dir === -1 ? b[field] - a[field] : a[field] - b[field]));
@@ -117,6 +126,12 @@ describe("backend/sia/financialQueryService", () => {
       const result = await service.getExpenseTotal(userA, AUG_2026);
       expect(result.hasData).toBe(true);
       expect(result.value).toBe(100);
+    });
+
+    it("adds the displayed paise per expense, including signed refunds", async () => {
+      const expenses = [1.005, 1.005, -0.01].map(amount => expense(userA, "Food", amount, "2026-08-05"));
+      const service = loadServiceWithFixtures({ expenses });
+      expect((await service.getExpenseTotal(userA, AUG_2026)).value).toBe(2.01);
     });
 
     it("returns each user's own independent total for the same period", async () => {

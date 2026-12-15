@@ -1,5 +1,4 @@
-// Current running-month nowcast. Every already-logged expense remains in
-// spentSoFar; robustly adjusted values influence only the unobserved days.
+// Adjust only future estimates. Keep recorded spending intact.
 "use strict";
 
 const categoryForecastAllocator = require("./categoryForecastAllocator");
@@ -7,8 +6,6 @@ const forecastBudgetRisk = require("./forecastBudgetRisk");
 const { fitRobustTrend } = require("./robustTrend");
 const { forecast: RULES } = require("./scores/forecastRules");
 
-// DAT-001-T03 -- shared with every other money-rounding call site via
-// backend/utils/money.js, instead of an independently redefined helper.
 const { roundMoney: round2 } = require("../../utils/money");
 const median = (values) => {
   if (!Array.isArray(values) || values.length === 0) return null;
@@ -16,8 +13,7 @@ const median = (values) => {
   const middle = Math.floor(sorted.length / 2);
   return sorted.length % 2 ? sorted[middle] : (sorted[middle - 1] + sorted[middle]) / 2;
 };
-const monthLabel = (date) =>
-  `${date.getFullYear()}-${String(date.getMonth() + 1).padStart(2, "0")}`;
+const { monthLabel, monthOrdinal } = require("../../utils/appCalendar");
 
 function sanitizeMonthlySeries(monthlySeries) {
   const byOrdinal = new Map();
@@ -80,7 +76,7 @@ function analyze({ input, currentMonthStart, currentMonthBudget } = {}) {
   const points = sanitizeMonthlySeries(safe.monthlySeries);
   if (points.length < RULES.currentMonth.minHistoryMonths) return unavailable(points.length);
   const { slope, intercept, residualMad } = fitRobustTrend(points);
-  const anchorOrdinal = currentMonthStart.getFullYear() * 12 + currentMonthStart.getMonth();
+  const anchorOrdinal = monthOrdinal(currentMonthStart);
   const baselineEstimate = Math.max(0, intercept + slope * anchorOrdinal);
   const baselineSpread = residualMad * RULES.madScaleConstant;
   const baseline = {
@@ -129,7 +125,7 @@ function analyze({ input, currentMonthStart, currentMonthBudget } = {}) {
     ? categoryForecastAllocator.allocate({
         categorySeries: safe.categorySeries,
         predictedTotal: expectedRemaining,
-        anchorOrdinal: currentMonthStart.getFullYear() * 12 + currentMonthStart.getMonth(),
+        anchorOrdinal: monthOrdinal(currentMonthStart),
       })
     : { categories: [] };
   const remainingByCategory = new Map(

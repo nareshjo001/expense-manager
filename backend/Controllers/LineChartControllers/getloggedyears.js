@@ -1,3 +1,4 @@
+const { resolveTimeZone } = require('../../utils/timeZone');
 const { UserModel, ExpenseModel } = require('../../config/Schemas');
 
 const getloggedyears = async (req, res) => {
@@ -8,12 +9,13 @@ const getloggedyears = async (req, res) => {
             return res.status(401).json({ message: 'User does not exist', success: false });
         }
 
-        // Use MongoDB aggregation to extract distinct years
+        // Match the app calendar used by groupByYear and resolveMultiYearRange.
+        const timezone = resolveTimeZone();
         const years = await ExpenseModel.aggregate([
             { $match: { userId: user._id } },
             {
                 $group: {
-                    _id: { $year: "$expenseDate" }
+                    _id: { $year: { date: "$expenseDate", timezone } }
                 }
             },
             { $sort: { _id: 1 } }

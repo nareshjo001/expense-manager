@@ -1,6 +1,7 @@
 const mongoose = require('mongoose');
 const { UserModel, ExpenseModel } = require('../../config/Schemas');
 const { clearUserExpenseCache } = require('../../utils/expenseCache');
+const { unlinkReceiptsForExpense } = require('../../Services/ReceiptServices/receiptQueryService');
 const { synchronizeAfterMutation, reserve, abandon } = require('../../Services/syncRecoveryService');
 
 const deleteExpense = async (req, res) => {
@@ -68,6 +69,21 @@ const deleteExpense = async (req, res) => {
                 writeStatus = "committed";
                 primaryWriteCommitted = true;
 
+                // A failed unlink must not report a failed expense deletion.
+                let receiptUnlinkPending = false;
+                const target = { userId: user._id, expenseId: deletedExpense._id };
+                try {
+                    await unlinkReceiptsForExpense(target);
+                } catch {
+                    // Retry only the conditional unlink, never the primary delete.
+                    try {
+                        await unlinkReceiptsForExpense(target);
+                    } catch {
+                        receiptUnlinkPending = true;
+                        console.error("Expense deleted but receipt unlink could not be confirmed.");
+                    }
+                }
+
                 // Cache clearing is a pure optimization (utils/expenseCache.js's
                 await clearUserExpenseCache(user._id);
 
@@ -84,6 +100,7 @@ const deleteExpense = async (req, res) => {
                     message: "Expense deleted successfully",
                     success: true,
                     derivedData,
+                    ...(receiptUnlinkPending && { receiptUnlinkPending: true }),
                     replayed: false,
                 });
 

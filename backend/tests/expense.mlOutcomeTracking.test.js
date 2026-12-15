@@ -1,12 +1,3 @@
-// ML-003-T05 -- Record viewed/accepted/corrected/abstained outcomes.
-//
-// Covers the new `mlAbstained` request field and the server-derived
-// `abstained`/`outcome` fields written onto MlFeedbackModel, plus the
-// mirrored `wasMlAbstained` field on ExpenseModel. Reuses the exact
-// loadApp()/validAddPayload()/postAdd() mocking pattern already
-// established in expense.categoryNormalization.route.test.js (in-memory
-// ExpenseModel/MlFeedbackModel stand-ins via jest.doMock('../config/Schemas'),
-// no real Mongo) rather than inventing a new one.
 "use strict";
 
 const jwt = require("jsonwebtoken");
@@ -55,10 +46,6 @@ const SYNCHRONIZED_RESULT = {
   recoveryPending: false,
 };
 
-// Stateful in-memory ExpenseModel stand-in -- identical shape to the one in
-// expense.categoryNormalization.route.test.js, duplicated here (not
-// imported) so this file stays a single, independently-readable unit, same
-// convention as the other route test files in this directory.
 function makeExpenseModel() {
   const store = new Map();
   let idCounter = 0;
@@ -70,6 +57,7 @@ function makeExpenseModel() {
     }
 
     this.save = async function () {
+      await ExpenseModelMock.beforeInsert();
       const key = `${this.userId}:${this.id}`;
       if (store.has(key)) {
         const err = new Error(
@@ -83,6 +71,7 @@ function makeExpenseModel() {
       }
       this._id = `expense-doc-${++idCounter}`;
       store.set(key, { ...this });
+      await ExpenseModelMock.afterInsert();
       return this;
     };
   }
@@ -99,6 +88,8 @@ function makeExpenseModel() {
     };
   };
 
+  ExpenseModelMock.beforeInsert = jest.fn();
+  ExpenseModelMock.afterInsert = jest.fn();
   ExpenseModelMock.__store = store;
   return ExpenseModelMock;
 }
@@ -109,11 +100,15 @@ function loadApp() {
   const findByIdMock = jest.fn(async (id) => ({ _id: id }));
   const ExpenseModelMock = makeExpenseModel();
 
-  const mlFeedbackSaveMock = jest.fn().mockResolvedValue(undefined);
   const mlFeedbackDocs = [];
+  const mlFeedbackSaveMock = jest.fn(async function () {
+    if (this._id && mlFeedbackDocs.some(row => row._id === this._id)) {
+      throw Object.assign(new Error("duplicate feedback"), { code: 11000, keyPattern: { _id: 1 } });
+    }
+    mlFeedbackDocs.push(this);
+  });
   function MlFeedbackModelMock(doc) {
     Object.assign(this, doc);
-    mlFeedbackDocs.push(this);
     this.save = mlFeedbackSaveMock;
   }
 
@@ -155,7 +150,7 @@ function loadApp() {
   }));
 
   const app = require(APP_PATH);
-  return { app, ExpenseModelMock, mlFeedbackDocs };
+  return { app, ExpenseModelMock, mlFeedbackDocs, mlFeedbackSaveMock, reserveMock, synchronizeAfterMutationMock };
 }
 
 const validAddPayload = (overrides = {}) => ({
@@ -173,6 +168,97 @@ const postAdd = (app, userId, payload) =>
     .post("/expense/add-expense")
     .set("Authorization", `Bearer ${signToken(userId)}`)
     .send(payload);
+
+describe("Expense feedback and retries", () => {
+  const correction = validAddPayload({ mlPredictedCategory: "Travel", mlConfidence: 0.8 });
+
+  it.each(["reservation", "insert"])("a failed %s produces no feedback, even when followed by retries", async (failure) => {
+    const { app, ExpenseModelMock, mlFeedbackDocs, reserveMock } = loadApp();
+    const fail = failure === "reservation" ? reserveMock : ExpenseModelMock.beforeInsert;
+    fail.mockRejectedValueOnce(new Error("write unavailable"));
+    const submit = () => postAdd(app, USER_ID, correction);
+
+    expect((await submit()).status).toBe(500);
+    expect(ExpenseModelMock.__store.size).toBe(0);
+    expect(mlFeedbackDocs).toHaveLength(0);
+
+    const saved = await submit();
+    expect(saved.status).toBe(201);
+    expect(mlFeedbackDocs).toHaveLength(1);
+    expect(mlFeedbackDocs[0]).toMatchObject({
+      expenseId: saved.body.data._id, userId: USER_ID, status: "pending", corrected: true,
+    });
+    mlFeedbackDocs[0].status = "trained";
+    expect((await submit()).body.replayed).toBe(true);
+    expect(ExpenseModelMock.__store.size).toBe(1);
+    expect(mlFeedbackDocs).toHaveLength(1);
+    expect(mlFeedbackDocs[0].status).toBe("trained");
+  }, 90000);
+
+  it("recovers a lost expense acknowledgement only after finding the committed row", async () => {
+    const { app, ExpenseModelMock, mlFeedbackDocs } = loadApp();
+    ExpenseModelMock.afterInsert.mockRejectedValueOnce(new Error("acknowledgement lost"));
+    expect((await postAdd(app, USER_ID, correction)).status).toBe(500);
+    expect(ExpenseModelMock.__store.size).toBe(1);
+    expect(mlFeedbackDocs).toHaveLength(0);
+
+    const retry = await postAdd(app, USER_ID, { ...correction, mlPredictedCategory: "Food" });
+    expect(retry.body.replayed).toBe(true);
+    expect(mlFeedbackDocs).toHaveLength(1);
+    expect(mlFeedbackDocs[0]).toMatchObject({
+      expenseId: retry.body.data._id, predictedCategory: "Travel", actualCategory: "Food", status: "pending",
+    });
+  }, 90000);
+
+  it("keeps a saved expense successful when feedback fails and recovers on replay", async () => {
+    const { app, ExpenseModelMock, mlFeedbackDocs, mlFeedbackSaveMock, synchronizeAfterMutationMock } = loadApp();
+    mlFeedbackSaveMock.mockRejectedValueOnce(new Error("feedback unavailable"));
+    const first = await postAdd(app, USER_ID, correction);
+    expect(first.status).toBe(201);
+    expect(synchronizeAfterMutationMock).toHaveBeenCalledTimes(1);
+    expect(mlFeedbackDocs).toHaveLength(0);
+    expect((await postAdd(app, USER_ID, correction)).body.replayed).toBe(true);
+    expect(ExpenseModelMock.__store.size).toBe(1);
+    expect(mlFeedbackDocs).toHaveLength(1);
+    expect(mlFeedbackDocs[0].expenseId).toBe(first.body.data._id);
+  }, 90000);
+
+  it.each([
+    ["Food", 201],
+    ["Travel", 409],
+  ])("concurrent submissions with second category %s record only the winner", async (category, expectedStatus) => {
+    const { app, ExpenseModelMock, mlFeedbackDocs } = loadApp();
+    let release;
+    const gate = new Promise(resolve => { release = resolve; });
+    ExpenseModelMock.beforeInsert.mockImplementationOnce(() => gate).mockImplementationOnce(() => release());
+    const responses = await Promise.all([
+      postAdd(app, USER_ID, correction),
+      postAdd(app, USER_ID, { ...correction, expenseCategory: category }),
+    ]);
+    expect(responses.map(r => r.status).sort()).toEqual([201, expectedStatus]);
+    const winner = responses.find(r => r.status === 201).body.data;
+    expect(mlFeedbackDocs).toHaveLength(1);
+    expect(mlFeedbackDocs[0]).toMatchObject({
+      expenseId: winner._id, actualCategory: winner.expenseCategory,
+      status: winner.expenseCategory === "Travel" ? null : "pending",
+    });
+  }, 90000);
+
+  it("ignores a missing confidence and does not accept a client-supplied replay marker", async () => {
+    const { app, mlFeedbackDocs } = loadApp();
+    const first = await postAdd(app, USER_ID, { ...correction, mlConfidence: undefined, mlFeedbackExpected: true });
+    expect(first.status).toBe(201);
+    expect((await postAdd(app, USER_ID, correction)).body.replayed).toBe(true);
+    expect(mlFeedbackDocs).toHaveLength(0);
+  }, 90000);
+
+  it("does not invent feedback from a replay of a legacy expense", async () => {
+    const { app, ExpenseModelMock, mlFeedbackDocs } = loadApp();
+    ExpenseModelMock.__store.set(`${USER_ID}:${correction.id}`, { ...correction, userId: USER_ID, _id: "old" });
+    expect((await postAdd(app, USER_ID, correction)).body.replayed).toBe(true);
+    expect(mlFeedbackDocs).toHaveLength(0);
+  }, 90000);
+});
 
 describe("ML-003-T05: POST /expense/add-expense records viewed/accepted/corrected/abstained outcomes", () => {
   it("committed prediction, kept -> outcome 'accepted', abstained false, corrected false", async () => {
@@ -195,9 +281,6 @@ describe("ML-003-T05: POST /expense/add-expense records viewed/accepted/correcte
     expect(mlFeedbackDocs[0].abstained).toBe(false);
     expect(mlFeedbackDocs[0].corrected).toBe(false);
     expect(mlFeedbackDocs[0].outcome).toBe("accepted");
-    // ML-003-T07 -- the retraining-eligibility field ("pending" only for a
-    // genuine correction) is untouched by T05's outcome/abstained fields:
-    // "accepted" is not a correction, so it must stay null, not "pending".
     expect(mlFeedbackDocs[0].status).toBeNull();
   }, 90000);
 
@@ -221,8 +304,6 @@ describe("ML-003-T05: POST /expense/add-expense records viewed/accepted/correcte
     expect(mlFeedbackDocs[0].abstained).toBe(false);
     expect(mlFeedbackDocs[0].corrected).toBe(true);
     expect(mlFeedbackDocs[0].outcome).toBe("corrected");
-    // ML-003-T07 -- a genuine correction must still reach "pending" so the
-    // retraining pipeline can pick it up, exactly as before T05 existed.
     expect(mlFeedbackDocs[0].status).toBe("pending");
   }, 90000);
 
@@ -246,9 +327,6 @@ describe("ML-003-T05: POST /expense/add-expense records viewed/accepted/correcte
     expect(mlFeedbackDocs[0].abstained).toBe(true);
     expect(mlFeedbackDocs[0].corrected).toBe(false);
     expect(mlFeedbackDocs[0].outcome).toBe("viewed");
-    // ML-003-T07 -- a "viewed" outcome (abstained suggestion accepted
-    // as-is) is not a correction either -- must stay null, not "pending",
-    // the same as a plain "accepted" outcome.
     expect(mlFeedbackDocs[0].status).toBeNull();
   }, 90000);
 
@@ -272,11 +350,6 @@ describe("ML-003-T05: POST /expense/add-expense records viewed/accepted/correcte
     expect(mlFeedbackDocs[0].abstained).toBe(true);
     expect(mlFeedbackDocs[0].corrected).toBe(true);
     expect(mlFeedbackDocs[0].outcome).toBe("abstained");
-    // ML-003-T07 -- the "abstained" outcome (suggestion overridden) IS a
-    // genuine correction under the pre-existing comparison, so it must
-    // still reach "pending" -- this is the case T05's own notes said was
-    // "already correct without needing any new logic"; this assertion is
-    // what actually proves that claim rather than leaving it undemonstrated.
     expect(mlFeedbackDocs[0].status).toBe("pending");
   }, 90000);
 
@@ -291,7 +364,6 @@ describe("ML-003-T05: POST /expense/add-expense records viewed/accepted/correcte
         expenseCategory: "Food",
         mlPredictedCategory: "Food",
         mlConfidence: 0.95,
-        // mlAbstained intentionally omitted.
       })
     );
 
@@ -347,7 +419,6 @@ describe("ML-003-T05: POST /expense/add-expense records viewed/accepted/correcte
       validAddPayload({
         id: "outcome-no-prediction-1",
         mlAbstained: true,
-        // mlPredictedCategory intentionally omitted -- no genuine prediction.
       })
     );
 

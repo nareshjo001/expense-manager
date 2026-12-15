@@ -1,9 +1,3 @@
-// REC-002-T03/T06 -- cron/recurringJob.js: lifecycle-aware query filtering
-// (status: 'active' only) and endDate auto-end.
-//
-// Same fast, fully-mocked-model pattern as
-// tests/recurringJob.categoryNormalization.test.js (that file's header
-// explains why: no app.js, no real mongoose, no real timers).
 "use strict";
 
 const RECURRING_EXPENSE_PATH = "../models/RecurringExpense";
@@ -122,6 +116,7 @@ function loadCronJob({ dueExpenses }) {
 const dueRecurring = (overrides = {}) => ({
   _id: "recurring-1",
   userId: USER_ID,
+  scheduleVersion: 4,
   expenseName: "Netflix",
   expenseCategory: "Entertainment",
   expenseAmount: 500,
@@ -147,7 +142,7 @@ describe("recurringJob: endDate auto-end (REC-002-T03/T06)", () => {
   it("auto-ends a definition whose nextDueDate has passed its endDate, without logging an expense", async () => {
     const recurring = dueRecurring({
       nextDueDate: new Date("2026-09-01T00:00:00.000Z"),
-      endDate: new Date("2026-08-15T00:00:00.000Z"), // already behind nextDueDate
+      endDate: new Date("2026-08-15T00:00:00.000Z"),
     });
     const {
       runCronCallback,
@@ -166,7 +161,10 @@ describe("recurringJob: endDate auto-end (REC-002-T03/T06)", () => {
     expect(synchronizeAfterMutationMock).not.toHaveBeenCalled();
 
     expect(findOneAndUpdateMock).toHaveBeenCalledWith(
-      { _id: "recurring-1", status: "active" },
+      {
+        _id: recurring._id, userId: USER_ID, status: "active",
+        scheduleVersion: 4, nextDueDate: recurring.nextDueDate, posting: { $ne: true },
+      },
       { $set: { status: "ended", endedAt: expect.any(Date) } }
     );
 
@@ -202,8 +200,6 @@ describe("recurringJob: endDate auto-end (REC-002-T03/T06)", () => {
     await runCronCallback();
 
     expect(createdExpenses).toHaveLength(1);
-    // Only the normal "expense logged" notification fires, not the
-    // ended-schedule one.
     expect(notificationCreateMock).toHaveBeenCalledTimes(1);
     expect(notificationCreateMock).toHaveBeenCalledWith(
       expect.objectContaining({ type: "recurring-expense" })
@@ -217,6 +213,7 @@ describe("recurringJob: endDate auto-end (REC-002-T03/T06)", () => {
     await runCronCallback();
 
     expect(createdExpenses).toHaveLength(1);
+    expect(createdExpenses[0]).toMatchObject({ recurringDefinitionId: recurring._id, isRecurring: true });
   });
 
   it("processes a mixed batch correctly: one auto-ends, one logs normally", async () => {
@@ -239,8 +236,6 @@ describe("recurringJob: endDate auto-end (REC-002-T03/T06)", () => {
     expect(createdExpenses).toHaveLength(1);
     expect(createdExpenses[0].userId).toBe(USER_ID);
 
-    // One call ends recurring-ending; another advances recurring-normal's
-    // schedule -- both go through findOneAndUpdate but with different shapes.
     const endingCall = findOneAndUpdateMock.mock.calls.find(
       ([filter]) => filter._id === "recurring-ending"
     );
@@ -304,16 +299,13 @@ describe("recurringJob: endDate auto-end (REC-002-T03/T06)", () => {
 
     await runCronCallback();
 
-    // No expense should be logged
     expect(createdExpenses).toHaveLength(0);
-    // No notification should be sent
     expect(notificationCreateMock).not.toHaveBeenCalled();
 
-    // Schedule should be advanced and date pulled from skippedDates
     expect(findOneAndUpdateMock).toHaveBeenCalledWith(
       {
-        _id: recurring._id,
-        nextDueDate: recurring.nextDueDate,
+        _id: recurring._id, userId: USER_ID, status: "active",
+        scheduleVersion: 4, nextDueDate: recurring.nextDueDate, posting: { $ne: true },
       },
       {
         $set: {

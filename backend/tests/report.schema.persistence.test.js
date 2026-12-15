@@ -1,4 +1,3 @@
-// Anomaly Detection V1 -- Batch 1 closure: real Mongoose schema
 "use strict";
 
 const mongoose = require("mongoose");
@@ -37,10 +36,8 @@ const baseMetadata = () => ({
   lastBudgetUpdate: null,
 });
 
-// Round-trips a document the same way the real read path does: construct
 function roundTripThroughSchemaAndCache(attrs) {
   const doc = new FinancialReport(attrs);
-  // `{ minimize: false }` matters here: Mongoose's default toObject()
   const asLean = doc.toObject({ minimize: false });
   return JSON.parse(JSON.stringify(asLean));
 }
@@ -150,19 +147,17 @@ describe("models/Report.js: anomalies section schema round-trip", () => {
     expect(anomaly).not.toHaveProperty("id");
     expect(anomaly).not.toHaveProperty("description");
     expect(anomaly.baseline).not.toHaveProperty("expenses");
-    // The stored `user` field is the report owner's id, deliberately
     expect(anomaly).not.toHaveProperty("user");
   });
 });
 
 describe("models/Report.js + reportContractVersion.js: legacy-document staleness detection", () => {
   it("a legacy document with no anomalies field at all reads back with the schema default, but is still correctly flagged stale by metadata.version", () => {
-    // Simulates a document persisted before the `anomalies` field existed
-    // on the schema at all -- no `anomalies` key is passed in.
+    // Simulate a report saved before anomaly detection.
     const legacyDoc = new FinancialReport({
       user: new mongoose.Types.ObjectId(),
       metadata: {
-        version: 1, // the pre-Batch-1 contract version
+        version: 1,
         generatedAt: "2026-01-01T00:00:00.000Z",
         reportPeriod: { month: 1, year: 2026 },
         lastExpenseUpdate: null,
@@ -171,11 +166,8 @@ describe("models/Report.js + reportContractVersion.js: legacy-document staleness
     });
     const rehydrated = JSON.parse(JSON.stringify(legacyDoc.toObject({ minimize: false })));
 
-    // Proves the exact masking behavior the task described: Mongoose's own
     expect(rehydrated.anomalies).toEqual({});
 
-    // Despite that, isCurrentReport() is not fooled, because it checks
-    // metadata.version, not `anomalies` at all.
     expect(isCurrentReport(rehydrated)).toBe(false);
   });
 
@@ -235,18 +227,6 @@ describe("models/Report.js + reportContractVersion.js: legacy-document staleness
   });
 });
 
-// ANL-001-T04 -- regression test for a real bug found while starting this
-// task: analytics/reportGenerator.js has computed and attached `insights`
-// to every generated report since ANL-001-T03, but models/Report.js never
-// declared the field. Mongoose's default `strict: true` mode silently
-// drops any undeclared path from a document/update, so `report.insights`
-// never actually survived a write -- confirmed here the same way the rest
-// of this file confirms every other section, by constructing a document
-// straight from attrs and checking what comes back, no live MongoDB
-// needed. Before the fix (models/Report.js gaining an `insights` field,
-// Mixed-typed and defaulted to `{}` like every sibling section), the
-// `toEqual` assertions below would fail with `rehydrated.insights` being
-// `undefined`.
 describe("models/Report.js: insights section schema round-trip (ANL-001-T04)", () => {
   it("a populated insights section (all four ANL-001-T03 sub-reports) survives the schema round-trip", () => {
     const insights = {
@@ -332,9 +312,6 @@ describe("models/Report.js: insights section schema round-trip (ANL-001-T04)", (
   });
 
   it("a legacy document with no insights field at all reads back with the schema default, not an error", () => {
-    // Simulates a report persisted before this field was declared -- no
-    // `insights` key is passed in at all, same convention as the
-    // equivalent "legacy document" test for `anomalies` above.
     const attrs = {
       user: new mongoose.Types.ObjectId(),
       metadata: baseMetadata(),
@@ -349,7 +326,6 @@ describe("models/Report.js: insights section schema round-trip (ANL-001-T04)", (
 describe("models/Report.js: forecast section schema round-trip (Batch 2)", () => {
   const { analyze: analyzeForecast } = require("../analytics/analyzers/forecastAnalyzer");
 
-  // Architecture-closure correction: forecastAnalyzer.js's input contract
   const buildStableSeries = (monthsBack, amount) =>
     Array.from({ length: monthsBack }, (_, i) => {
       const monthsAgo = monthsBack - i;
@@ -400,10 +376,8 @@ describe("models/Report.js: forecast section schema round-trip (Batch 2)", () =>
     });
     const rehydrated = JSON.parse(JSON.stringify(batch1Doc.toObject({ minimize: false })));
 
-    // A Batch-1 (version 2) document has no forecast section at all,
     expect(rehydrated.forecast).toEqual({});
     expect(isCurrentReport(rehydrated)).toBe(false);
-    // Prediction Layer V1 bumped the contract from 3 to 4 (the forecast
     expect(isCurrentReport({ metadata: { version: 3 } })).toBe(false);
   });
 
@@ -413,21 +387,18 @@ describe("models/Report.js: forecast section schema round-trip (Batch 2)", () =>
     expect(isCurrentReport({ metadata: { version: 6 } })).toBe(false);
     expect(isCurrentReport({ metadata: { version: 7 } })).toBe(false);
     expect(isCurrentReport({ metadata: { version: 8 } })).toBe(false);
-    // Superseded by ANL-001-T03 below, but kept as its own assertion since
-    // it documents a real, still-true historical boundary (the 8->9 bump),
-    // not just the current value.
     expect(isCurrentReport({ metadata: { version: 9 } })).toBe(false);
   });
 
-  // ANL-001-T03: adds report.insights (weeklyChange/categoryPattern/
-  // stability/chartFindings) and removes the dead summary.healthScore/
-  // riskLevel fields -- both an addition and a removal, so per
-  // reportContractVersion.js's own convention this is a real contract
-  // change, not a silent pass-through, and gets its own version and its
-  // own boundary test rather than just bumping the constant above.
-  it("ANL-001-T03's new insights section bumped the contract to 10 -- version 9 is stale", () => {
-    expect(CURRENT_REPORT_VERSION).toBe(10);
+  it("reports from before the version 10 insights section remain stale", () => {
     expect(isCurrentReport({ metadata: { version: 9 } })).toBe(false);
-    expect(isCurrentReport({ metadata: { version: 10 } })).toBe(true);
+  });
+
+  it("version 13 replaces reports with old streaks, ranges or stability buckets", () => {
+    expect(CURRENT_REPORT_VERSION).toBe(13);
+    expect(isCurrentReport({ metadata: { version: 10 } })).toBe(false);
+    expect(isCurrentReport({ metadata: { version: 11 } })).toBe(false);
+    expect(isCurrentReport({ metadata: { version: 12 } })).toBe(false);
+    expect(isCurrentReport({ metadata: { version: 13 } })).toBe(true);
   });
 });

@@ -1,6 +1,6 @@
 const { UserModel } = require('../../config/Schemas');
 const { getCategoryBreakdown } = require('../../Services/ChartServices/chart.service');
-const { resolveMonthRange, resolveCurrentYearRange } = require('../../Services/ChartServices/chartRangeResolver');
+const { resolveMonthRange, resolveYearRange, resolveCurrentYearRange } = require('../../Services/ChartServices/chartRangeResolver');
 
 const barchartbycategory = async (req, res) => {
   try {
@@ -10,18 +10,22 @@ const barchartbycategory = async (req, res) => {
       return res.status(401).json({ message: 'User does not exist', success: false });
     }
 
-    const month = req.query.month; // Expected format: "YYYY-MM"
+    const { month, year } = req.query;
+    if (year !== undefined && (month !== undefined || typeof year !== 'string' || !/^[1-9]\d{3}$/.test(year))) {
+      return res.status(400).json({ message: 'Provide either a four-digit year or a month', success: false });
+    }
+
     let startDate, endDate;
 
     if (month) {
       // Parse year and month from query
-      const [year, monthNum] = month.split("-").map(Number);
-
-      // Resolve date range for the selected month
-      ({ startDate, endDate } = resolveMonthRange(year, monthNum));
-
+      const [monthYear, monthNum] = month.split("-").map(Number);
+      ({ startDate, endDate } = resolveMonthRange(monthYear, monthNum));
+    } else if (year) {
+      // The device may enter the new year before or after the server.
+      ({ startDate, endDate } = resolveYearRange(Number(year)));
     } else {
-      // Default: full current year
+      // Older clients omit the year.
       ({ startDate, endDate } = resolveCurrentYearRange());
     }
 

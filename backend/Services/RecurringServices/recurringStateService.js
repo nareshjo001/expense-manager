@@ -1,12 +1,12 @@
 const { RecurringExpenseModel } = require('../../models/RecurringExpense');
 
-// Single source of truth for "is this expense recurring": RecurringExpenseModel
-const annotateRecurringState = async (userId, expenseOrExpenses) => {
+const { isRecurringOccurrence } = require('../../utils/recurringOccurrence');
+
+const annotateRecurringState = async (userId, expenseOrExpenses, ownerIds) => {
     const isArrayInput = Array.isArray(expenseOrExpenses);
     const list = isArrayInput ? expenseOrExpenses : [expenseOrExpenses];
 
-    // Collect unique expense ids up front so a mixed/duplicate collection
-    // still results in exactly one query.
+    // Deduplicate expense IDs before querying schedules.
     const idSet = new Set();
     for (const exp of list) {
         if (exp && exp._id !== undefined && exp._id !== null) {
@@ -14,9 +14,8 @@ const annotateRecurringState = async (userId, expenseOrExpenses) => {
         }
     }
 
-    let recurringIdSet = new Set();
-    if (idSet.size > 0) {
-        // User-scoped -- another user's RecurringExpense definitions can
+    let recurringIdSet = new Set(ownerIds?.map(String));
+    if (!ownerIds && idSet.size > 0) {
         const definitions = await RecurringExpenseModel.find(
             { userId, expenseId: { $in: [...idSet] } },
             { expenseId: 1 }
@@ -26,9 +25,11 @@ const annotateRecurringState = async (userId, expenseOrExpenses) => {
 
     const annotated = list.map((exp) => {
         if (!exp || exp._id === undefined || exp._id === null) return exp;
-        // Always overwritten -- the stored mirror value is never trusted or
-        // exposed once authoritative data is available.
-        return { ...exp, isRecurring: recurringIdSet.has(String(exp._id)) };
+        const ownsSchedule = recurringIdSet.has(String(exp._id));
+        if (isRecurringOccurrence(exp, ownsSchedule)) {
+            return { ...exp, isRecurring: true, isRecurringOccurrence: true };
+        }
+        return { ...exp, isRecurring: ownsSchedule };
     });
 
     return isArrayInput ? annotated : annotated[0];

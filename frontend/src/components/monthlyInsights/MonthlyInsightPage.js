@@ -7,24 +7,26 @@ import OverallInsight from "./OverallInsight";
 import AiMonthlySummary from "./AiMonthlySummary";
 import QueryState from "../common/QueryState";
 import { useReport } from "../../hooks/useReport";
+import { useCalendarMonth } from "../../hooks/useCalendarMonth";
 import './Layout.css';
 
-// Assembles the budget insights dashboard from the shared report query.
 export default function MonthlyInsightPage () {
-  const { data: report, isLoading, isError, refetch } = useReport();
+  const month = useCalendarMonth();
+  const { data: report, isLoading, isError, refetch, waitingForMonth } = useReport(month);
 
-  // " text for an error AND for a brand-new account with no data yet.
   const isEmpty = !isLoading && !isError && !report;
 
   return (
     <div className="monthly-page-container">
       <QueryState
         isLoading={isLoading}
-        isError={isError}
+        isError={isError || waitingForMonth}
         isEmpty={isEmpty}
         onRetry={refetch}
         loadingLabel="Loading your monthly insights..."
-        errorLabel="We couldn't load your report. Please try again."
+        errorLabel={waitingForMonth
+          ? "Waiting for this month's report. We'll check again automatically."
+          : "We couldn't load your report. Please try again."}
         emptyLabel="No report data yet."
         emptyHint="Add some expenses to see insights here."
       >
@@ -35,24 +37,16 @@ export default function MonthlyInsightPage () {
             forecast={report?.forecast}
             report={report}
           />
-          {/* Anomaly Detection Layer V1: reads report.anomalies from the SAME
-              report query every section above already uses -- no extra fetch,
-              no second useReport() call. */}
+          {/* Reuse the report for anomalies. */}
           <AnomalyInsights report={report} />
         </div>
         <SpendingInsights report={report} />
-        {/* Prediction Layer V1: merged into BudgetIntelligence as shown in the redesign.
-            Preserved here with hide={true} for backwards compatibility and test assertions. */}
+        {/* Budget Intelligence now shows the forecast. */}
         <SpendingForecast report={report} hide={true} />
         <OverallInsight report={report} hide={true} />
       </QueryState>
-      {/* AI-001-T06 -- opt-in AI summary card, rendered OUTSIDE the report
-          QueryState above on purpose: it fetches its own opt-in/
-          regeneration-usage state (AI-001-T05's preferences endpoint), a
-          separate backend concern from the report query every section
-          above depends on, so a report load failure/empty state should
-          not also hide the opt-in toggle. */}
-      <AiMonthlySummary />
+      {/* The opt-in summary loads independently of the report. */}
+      {!waitingForMonth && <AiMonthlySummary key={month} />}
     </div>
   )
 }

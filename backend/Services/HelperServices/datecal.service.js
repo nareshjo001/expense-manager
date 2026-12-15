@@ -1,8 +1,9 @@
-// Resolve the start and end of a month.
+const { calendarParts, startOfDay } = require('../../utils/appCalendar');
+
+// Budget queries use an exclusive upper bound.
 const getMonthRange = (date = new Date()) => {
-    const monthStart = new Date(date.getFullYear(), date.getMonth(), 1);
-    const monthEnd = new Date(date.getFullYear(), date.getMonth() + 1, 1);
-    return { monthStart, monthEnd };
+    const { year, month } = calendarParts(date);
+    return { monthStart: startOfDay(year, month), monthEnd: startOfDay(year, month + 1) };
 };
 
 // Utility function to calculate date ranges 
@@ -11,13 +12,13 @@ const getLastWeekQueryDates = () => {
     const now = new Date();
 
     // Calculate date ranges
-    const sevenDaysAgo = new Date();
+    const sevenDaysAgo = new Date(now);
     sevenDaysAgo.setDate(now.getDate() - 7);
 
-    const fourteenDaysAgo = new Date();
+    const fourteenDaysAgo = new Date(now);
     fourteenDaysAgo.setDate(now.getDate() - 14);
 
-    const fourtyTwoDaysAgo = new Date();
+    const fourtyTwoDaysAgo = new Date(now);
     fourtyTwoDaysAgo.setDate(now.getDate() - 42);
 
     return {

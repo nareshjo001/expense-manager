@@ -5,6 +5,7 @@
 const mongoose = require("mongoose");
 const { ExpenseModel } = require("../../config/Schemas");
 const { normalizeCategoryForGrouping } = require("../../utils/categoryNormalization");
+const { expenseTotalStages } = require("../../utils/aggregationHelpers");
 const { toMinorUnits } = require("../../utils/money");
 const { monthToRange } = require("./categoryBudgetContract");
 
@@ -24,7 +25,7 @@ async function aggregateSpentByCategory(userId, month) {
         expenseDate: { $gte: monthStart, $lt: monthEnd },
       },
     },
-    { $group: { _id: "$expenseCategory", total: { $sum: "$expenseAmount" } } },
+    ...expenseTotalStages("$expenseCategory"),
   ]);
 
   const byCategory = new Map();

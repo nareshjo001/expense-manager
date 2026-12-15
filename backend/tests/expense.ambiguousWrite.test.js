@@ -1,4 +1,3 @@
-// Phase C.4 requirement #1 -- ambiguous MongoDB write outcomes.
 "use strict";
 
 const jwt = require("jsonwebtoken");
@@ -42,8 +41,6 @@ const EXPENSE_ID = "64f1a2b3c4d5e6f7a8b9c0d1";
 const JAN_2026 = new Date("2026-01-15T00:00:00.000Z");
 const JAN_MONTH_KEY = JAN_2026.toLocaleString("default", { month: "short", year: "numeric" });
 
-// Real CAS filter evaluation shared by the Budget/Report fakes -- mirrors
-// mutationRecoveryCorrectness.test.js's casFilterMatches exactly.
 function casFilterMatches(doc, filter) {
   if (!filter.$or) return true;
   const currentRevision = doc.syncRevision;
@@ -58,7 +55,6 @@ function casFilterMatches(doc, filter) {
   });
 }
 
-// A REAL, stateful ExpenseModel: `_store` is the actual authoritative
 function makeExpenseModel(seedDocs = []) {
   const store = new Map();
   for (const doc of seedDocs) {
@@ -93,7 +89,6 @@ function makeExpenseModel(seedDocs = []) {
       return docs.length > 0 ? [{ _id: null, total }] : [];
     }),
     findOne: (filter) => {
-      // Supports BOTH the _id-based pre-read (edit/delete) and the
       let matches = null;
       if (filter._id !== undefined) {
         const doc = store.get(String(filter._id));
@@ -115,7 +110,6 @@ function makeExpenseModel(seedDocs = []) {
         },
       };
     },
-    // Constructor-style `new ExpenseModel(doc)` -- addexpense.js's own usage.
     _Model: function ExpenseDoc(doc) {
       Object.assign(this, doc);
       if (this.expenseDate !== undefined) this.expenseDate = new Date(this.expenseDate);
@@ -157,8 +151,6 @@ function makeExpenseModel(seedDocs = []) {
   };
 }
 
-// Real in-memory PendingSync store -- identical CAS/update semantics to
-// mutationRecoveryCorrectness.test.js's makeFakePendingSyncModel.
 function makeFakePendingSyncModel() {
   const store = new Map();
 
@@ -332,7 +324,6 @@ function makeFakeFinancialReportModel() {
   };
 }
 
-// Real-ish Redis keyspace, matching cache/reportCache.js's CAS scripts --
 function makeFakeRedisClient() {
   const store = new Map();
   return {
@@ -379,7 +370,6 @@ function loadApp({ seedExpenses = [] } = {}) {
 
   const findByIdMock = jest.fn(async (id) => ({ _id: id }));
   const expenseModelFns = makeExpenseModel(seedExpenses);
-  // ExpenseModel must be callable as `new ExpenseModel(doc)` (addexpense.js)
   const ExpenseModelMock = expenseModelFns._Model;
   ExpenseModelMock.aggregate = expenseModelFns.aggregate;
   ExpenseModelMock.findOne = expenseModelFns.findOne;
@@ -412,6 +402,9 @@ function loadApp({ seedExpenses = [] } = {}) {
     getCache: jest.fn(async () => null),
   }));
 
+  jest.doMock("../models/Receipt", () => ({
+    updateMany: jest.fn().mockResolvedValue({ acknowledged: true, modifiedCount: 0 }),
+  }));
   const app = require(APP_PATH);
   const syncRecoveryService = require("../Services/syncRecoveryService");
   return { app, expenseModelFns, fakeBudgetModel, fakePendingSync, fakeReportModel, fakeRedisClient, syncRecoveryService };
@@ -439,23 +432,17 @@ describe("Phase C.4 requirement #1 -- ambiguous write outcomes: ADD", () => {
       });
     consoleErrorSpy.mockRestore();
 
-    // 3. The request fails.
     expect(res.status).toBe(500);
-    // 1. The write genuinely mutated the store -- the expense IS there.
     const stored = [...expenseModelFns._store.values()];
     expect(stored).toHaveLength(1);
     expect(stored[0].expenseAmount).toBe(500);
 
-    // 4. The reservation survives -- not abandoned.
     const pendingBefore = await syncRecoveryService.getPendingSync(USER_ID);
-    // add uses per-month budgetTokens, not the userWide reservation.
     expect(pendingBefore.reservedUserWideReservations).toHaveLength(0);
     expect(pendingBefore.reservedBudgetMonths).toHaveLength(1);
     expect(pendingBefore.reservedReports).toHaveLength(1);
     expect(pendingBefore.reservedReports[0].token).toBeTruthy();
 
-    // 5. A later read repairs Budget, report, and Redis from the
-    // authoritative (already-committed) expense data.
     const farFuture = pendingBefore.reservedBudgetMonths[0].reservedAt.getTime() + syncRecoveryService.RESERVATION_STALE_MS + 1000;
     const repairResult = await syncRecoveryService.repairIfPending(USER_ID, { now: farFuture });
 
@@ -485,10 +472,8 @@ describe("Phase C.4 requirement #1 -- ambiguous write outcomes: EDIT", () => {
     consoleErrorSpy.mockRestore();
 
     expect(res.status).toBe(500);
-    // The write genuinely mutated the store.
     expect(expenseModelFns._store.get(EXPENSE_ID).expenseAmount).toBe(750);
 
-    // The reservation survives.
     const pendingBefore = await syncRecoveryService.getPendingSync(USER_ID);
     expect(pendingBefore.reservedUserWideReservations).toHaveLength(1);
     expect(pendingBefore.reservedUserWideReservations[0].token).toBeTruthy();
@@ -519,7 +504,6 @@ describe("Phase C.4 requirement #1 -- ambiguous write outcomes: DELETE", () => {
     consoleErrorSpy.mockRestore();
 
     expect(res.status).toBe(500);
-    // The write genuinely mutated the store -- the expense is gone.
     expect(expenseModelFns._store.has(EXPENSE_ID)).toBe(false);
 
     const pendingBefore = await syncRecoveryService.getPendingSync(USER_ID);
@@ -530,7 +514,6 @@ describe("Phase C.4 requirement #1 -- ambiguous write outcomes: DELETE", () => {
     const repairResult = await syncRecoveryService.repairIfPending(USER_ID, { now: farFuture });
 
     expect(repairResult.attempted).toBe(true);
-    // The month now totals 0 -- the deletion is correctly reflected.
     expect(fakeBudgetModel.get(USER_ID, JAN_MONTH_KEY).spent).toBe(0);
     expect(fakeReportModel._store.get(USER_ID)).toBeTruthy();
     expect(fakeRedisClient._store.get(`report:${USER_ID}`)).toBeTruthy();
@@ -540,8 +523,8 @@ describe("Phase C.4 requirement #1 -- ambiguous write outcomes: DELETE", () => {
 describe("Phase C.4 -- retained proof: a DEFINITE no-write outcome still safely abandons", () => {
   it("ADD: E11000 (this attempt's own insert conclusively never landed) abandons the reservation", async () => {
     const { app, syncRecoveryService } = loadApp();
-    // Two concurrent adds with the SAME idempotency id: the first genuinely
-    const app2 = app; // same app instance; the mock ExpenseModel is shared per loadApp() call
+    // Both callers retry with the same idempotency key.
+    const app2 = app;
 
     const first = await request(app2)
       .post("/expense/add-expense")
@@ -556,7 +539,6 @@ describe("Phase C.4 -- retained proof: a DEFINITE no-write outcome still safely 
       });
     expect(first.status).toBe(201);
 
-    // A second add reusing the SAME id but a DIFFERENT payload -- the
     const second = await request(app2)
       .post("/expense/add-expense")
       .set("Authorization", authHeader())
@@ -571,7 +553,6 @@ describe("Phase C.4 -- retained proof: a DEFINITE no-write outcome still safely 
     expect(second.status).toBe(409);
 
     const pending = await syncRecoveryService.getPendingSync(USER_ID);
-    // Only the first (successful) add's Tier-1 work remains -- the second
     expect(pending.reservedBudgetMonths).toHaveLength(0);
   });
 
@@ -580,7 +561,6 @@ describe("Phase C.4 -- retained proof: a DEFINITE no-write outcome still safely 
       seedExpenses: [{ _id: EXPENSE_ID, userId: USER_ID, expenseDate: JAN_2026, expenseName: "Rent", expenseCategory: "Housing", expenseAmount: 500 }],
     });
 
-    // Delete the expense out from under the edit's own pre-read by issuing
     const deleteRes = await request(app)
       .delete("/expense/delete-expense")
       .set("Authorization", authHeader())
@@ -594,7 +574,6 @@ describe("Phase C.4 -- retained proof: a DEFINITE no-write outcome still safely 
       .send({ expenseAmount: 20 });
     expect(editRes.status).toBe(404);
 
-    // The edit's own reservation (taken before its own findOneAndUpdate)
     const pending = await syncRecoveryService.getPendingSync(USER_ID);
     expect(pending.reservedUserWideReservations).toHaveLength(0);
   });

@@ -106,6 +106,7 @@ async function runEdit(amount, harness) {
 describe("Remediation Workstream A: PUT /update-expense amount validation", () => {
   const invalidCases = [
     ["zero", 0],
+    ["below half a paisa", 0.004],
     ["negative", -50],
     ["NaN", NaN],
     ["Infinity", Infinity],
@@ -135,6 +136,12 @@ describe("Remediation Workstream A: PUT /update-expense amount validation", () =
     expect(harness.reserveMock).not.toHaveBeenCalled();
     expect(harness.synchronizeAfterMutationMock).not.toHaveBeenCalled();
     expect(harness.clearUserExpenseCacheMock).not.toHaveBeenCalled();
+  });
+
+  it("rounds a string edit to the nearest paisa before dispatch", async () => {
+    const harness = loadEditExpense({ originalExpense: originalDoc(), updateResult: originalDoc() });
+    await runEdit("1.005", harness);
+    expect(harness.findOneAndUpdateMock.mock.calls[0][1].$set.expenseAmount).toBe(1.01);
   });
 
   it("2. accepts a valid positive finite number", async () => {

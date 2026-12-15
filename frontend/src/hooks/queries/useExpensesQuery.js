@@ -1,9 +1,10 @@
+import { useQueryDeadline } from "./useQueryDeadline";
 import { useQuery } from "@tanstack/react-query";
+import { useCalendarMonth } from "../useCalendarMonth";
 import { getLastWeekExpenses, getExpensesByCategory } from "../../api/expenseApi";
 import { queryKeys } from "../../query/queryKeys";
 
-// Resolves the active filter mode into a stable cache key, query function, and enabled flag.
-const resolveExpenseMode = (filter, period) => {
+const resolveExpenseMode = (filter, period, month) => {
   if (filter === "") {
     return {
       filters: { mode: "lastWeek" },
@@ -13,25 +14,30 @@ const resolveExpenseMode = (filter, period) => {
   }
 
   if (filter === "bycategory" && period) {
+    const calendarPeriod = period === "thismonth" ? month : month.slice(0, 4);
     return {
-      filters: { mode: "category", period },
-      queryFn: ({ signal }) => getExpensesByCategory(period, signal),
+      filters: { mode: "category", period, calendarPeriod },
+      queryFn: ({ signal }) => getExpensesByCategory(period, signal, calendarPeriod),
       enabled: true,
     };
   }
 
-  // No complete filter selection yet (or "custom", handled separately) --
-  // stays disabled so nothing fetches until the user finishes choosing.
   return { filters: { mode: "none" }, queryFn: () => null, enabled: false };
 };
 
-// Unifies last-week and by-category expense fetching behind one query per active filter mode.
 export const useExpensesQuery = (filter, period) => {
-  const { filters, queryFn, enabled } = resolveExpenseMode(filter, period);
+  const month = useCalendarMonth();
+  const { filters, queryFn, enabled } = resolveExpenseMode(filter, period, month);
 
-  return useQuery({
+  const query = useQuery({
     queryKey: queryKeys.expenses.list(filters),
     queryFn,
     enabled,
+    // Server-side postings can change the list without a local edit.
+    refetchInterval: filters.mode === "category" ? 5 * 60 * 1000 : false,
+    refetchOnWindowFocus: filters.mode === "category",
   });
+
+  const delay = filter === "" ? query.data?.refreshAfterMs : null;
+  return useQueryDeadline(query, delay);
 };

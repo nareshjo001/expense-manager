@@ -1,5 +1,3 @@
-// DAT-001-T03 -- backend/utils/money.js: the single source of truth for
-// rupees<->paise conversion and rounding (ADR-0003).
 "use strict";
 
 const {
@@ -30,9 +28,15 @@ describe("toMinorUnits", () => {
   });
 
   test("corrects classic floating-point representation error at the rounding boundary", () => {
-    // 2.675 * 100 is 267.49999999999997 in IEEE-754, not 267.5 --
-    // Math.round alone would wrongly give 267.
+    // Binary rounding puts 2.675 * 100 just below 267.5.
     expect(toMinorUnits(2.675)).toBe(268);
+  });
+
+  test("distinguishes exact half-paise ties from nearby smaller amounts", () => {
+    expect(toMinorUnits(1.004999999999)).toBe(100);
+    expect(toMinorUnits(1.005)).toBe(101);
+    expect(toMinorUnits(-1.005)).toBe(-101);
+    expect(toMinorUnits(1e-7)).toBe(0);
   });
 
   test("throws on a non-finite input", () => {
@@ -76,7 +80,7 @@ describe("roundMoney", () => {
 describe("sumMinor", () => {
   test("sums integer paise exactly, avoiding float drift a rupee-float sum would risk", () => {
     const values = Array(10).fill(toMinorUnits(0.1));
-    expect(sumMinor(values)).toBe(100); // 10 x 0.1 = 1.00 rupee = 100 paise
+    expect(sumMinor(values)).toBe(100);
   });
 
   test("returns 0 for an empty array", () => {

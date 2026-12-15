@@ -1,12 +1,11 @@
-// Transaction-to-aggregate boundary for the current-month nowcast. Raw
 "use strict";
+
+const { calendarParts, daysInMonth, startOfMonth } = require("../utils/appCalendar");
 
 const { forecast: RULES } = require("./analyzers/scores/forecastRules");
 const { anomaly: ANOMALY_RULES } = require("./analyzers/scores/expenseAnomalyRules");
 const { normalizeCategoryForGrouping } = require("../utils/categoryNormalization");
 
-// DAT-001-T03 -- shared with every other money-rounding call site via
-// backend/utils/money.js, instead of an independently redefined helper.
 const { roundMoney: round2 } = require("../utils/money");
 const median = (values) => {
   if (!Array.isArray(values) || values.length === 0) return 0;
@@ -30,7 +29,10 @@ const parseDate = (value) => {
   return Number.isNaN(date.getTime()) ? null : date;
 };
 
-const monthKeyOf = (date) => `${date.getFullYear()}-${date.getMonth()}`;
+const monthKeyOf = (date) => {
+  const { year, month } = calendarParts(date);
+  return `${year}-${month - 1}`;
+};
 
 const normalizeExpenseName = (value) => {
   if (typeof value !== "string") return "";
@@ -108,16 +110,12 @@ function buildCurrentMonthForecastInput({
 } = {}) {
   if (!(currentMonthStart instanceof Date) || Number.isNaN(currentMonthStart.getTime())) return null;
   const now = asOfDate instanceof Date && !Number.isNaN(asOfDate.getTime()) ? asOfDate : currentMonthStart;
-  const earliestAllowed = new Date(
-    currentMonthStart.getFullYear(),
-    currentMonthStart.getMonth() - RULES.maxHistoryMonths,
-    1
-  );
+  const earliestAllowed = startOfMonth(currentMonthStart, -RULES.maxHistoryMonths);
 
   const historicalRows = (Array.isArray(recentExpensePool) ? recentExpensePool : [])
     .map((record) => toRow(record, earliestAllowed, currentMonthStart))
     .filter(Boolean);
-  const monthEnd = new Date(currentMonthStart.getFullYear(), currentMonthStart.getMonth() + 1, 1);
+  const monthEnd = startOfMonth(currentMonthStart, 1);
   const currentRows = (Array.isArray(currentMonthExpenses) ? currentMonthExpenses : [])
     .map((record) => toRow(record, currentMonthStart, monthEnd))
     .filter(Boolean);
@@ -213,9 +211,9 @@ function buildCurrentMonthForecastInput({
       const total = rows.reduce((sum, row) => sum + row.adjustedAmount, 0);
       if (!(total > 0)) return null;
       const [year, monthIndex] = monthKey.split("-").map(Number);
-      const comparableDay = Math.min(now.getDate(), new Date(year, monthIndex + 1, 0).getDate());
+      const comparableDay = Math.min(calendarParts(now).day, new Date(Date.UTC(year, monthIndex + 1, 0)).getUTCDate());
       const throughDay = rows
-        .filter((row) => row.date.getDate() <= comparableDay)
+        .filter((row) => calendarParts(row.date).day <= comparableDay)
         .reduce((sum, row) => sum + row.adjustedAmount, 0);
       return Math.min(1, Math.max(0, throughDay / total));
     })
@@ -247,8 +245,8 @@ function buildCurrentMonthForecastInput({
     historicalAdjustments,
     currentAdjustments,
     asOfDate: now.toISOString(),
-    elapsedDay: now.getDate(),
-    daysInMonth: new Date(currentMonthStart.getFullYear(), currentMonthStart.getMonth() + 1, 0).getDate(),
+    elapsedDay: calendarParts(now).day,
+    daysInMonth: daysInMonth(currentMonthStart),
   };
 }
 

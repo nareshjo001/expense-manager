@@ -1,5 +1,4 @@
 import React, { useState, useContext, useEffect } from 'react';
-// DAT-001-T06 -- money renders through the shared formatter.
 import { formatMoney } from "../../../utils/money";
 import Select from 'react-select';
 import { motion, AnimatePresence } from 'framer-motion'
@@ -18,8 +17,8 @@ import QueryState from '../../common/QueryState';
 import { useTrendChartQuery } from '../../../hooks/queries/useTrendChartQuery';
 import { useLoggedYearsQuery } from '../../../hooks/queries/useLoggedYearsQuery';
 import { useReport } from '../../../hooks/useReport';
+import { useCalendarMonth } from '../../../hooks/useCalendarMonth';
 
-// Trend line chart (week/month/year, with optional multi-year comparison) with cancellable data fetching per filter change.
 const TrendChartPage = ({ expenses }) => {
 
   const { theme } = useContext(ThemeContext);
@@ -31,7 +30,8 @@ const TrendChartPage = ({ expenses }) => {
   const [selectedYears, setSelectedYears] = useState([]);
 
   const { notifyChartFilterApplied, clearChartInsights, isChartInsightReady, chartInsightText } =  useChartInsights();
-  const { data: report } = useReport();
+  const calendarMonth = useCalendarMonth();
+  const { data: report } = useReport(calendarMonth);
 
   useEffect(() => {
     clearChartInsights();
@@ -39,22 +39,8 @@ const TrendChartPage = ({ expenses }) => {
 
   const trendChartQuery = useTrendChartQuery(viewBy, selectedMonthYear, selectedYear, compareByYear, selectedYears);
 
-  // ANL-001-T04 -- backend-authoritative line-chart insight.
-  // report.insights.chartFindings.line is derived from trendReport.monthlyTrend,
-  // a CURRENT-MONTH-vs-PREVIOUS-MONTH comparison (backend/analytics/analyzers/
-  // trendAnalyzer.js). That snapshot is only a faithful description of what
-  // THIS chart is showing when the chart itself is plotting the current
-  // calendar year's month-by-month trend (viewBy === 'bymonth' with
-  // selectedYear === the current year). In every other view (week, byyear in
-  // any form, or bymonth with a past/future/unset year) the chart is showing
-  // a different slice of data than the backend snapshot was computed over, so
-  // those cases keep using the existing frontend rule via
-  // notifyChartFilterApplied, unchanged.
-  const currentYear = new Date().getFullYear();
   const isCurrentYearMonthlyView =
-    viewBy === 'bymonth' &&
-    selectedYear !== '' &&
-    Number(selectedYear) === currentYear;
+    viewBy === 'bymonth' && selectedYear === calendarMonth.slice(0, 4);
 
   const lineFindings = report?.insights?.chartFindings?.line;
   const hasBackendLineInsight = isCurrentYearMonthlyView && lineFindings?.hasData === true;
@@ -62,15 +48,7 @@ const TrendChartPage = ({ expenses }) => {
   let backendLineInsight = null;
   if (hasBackendLineInsight) {
     const { direction, volatility } = lineFindings;
-    // NOTE: this `volatility` is trendReport.spendingDirectionStrength, a
-    // signed, multi-period weighted-trend signal computed by the backend --
-    // it is NOT the same metric as the old frontend rule's `isVolatile`
-    // (which averaged the absolute percent-change between consecutive points
-    // of whichever data array the currently-selected filter returned). These
-    // are two genuinely different measurements, so the >= 30 threshold below
-    // was chosen fresh for this field, not reused from the old rule or from
-    // this same backend file's unrelated 15/-15 "Increasing"/"Decreasing"
-    // summary-label cutoffs.
+    // Volatility here represents signed trend strength.
     const isStrong = typeof volatility === 'number' && Math.abs(volatility) >= 30;
 
     if (direction === 'up') {
@@ -82,13 +60,10 @@ const TrendChartPage = ({ expenses }) => {
         ? { severity: 'MEDIUM', trend: 'DOWN', text: 'Spending has been trending downward recently.' }
         : { severity: 'LOW', trend: 'DOWN', text: 'Spending has shown a downward pattern in recent periods.' };
     } else {
-      // "same", null, or any unexpected value
       backendLineInsight = { severity: 'LOW', trend: 'FLAT', text: 'Your spending stayed at similar levels during this period.' };
     }
   }
 
-  // useQuery no longer supports an onSuccess callback, so the chart insight notification runs here instead, once per new successful fetch.
-  // Skipped when the backend-derived insight above already applies (matching filter + hasData), since that fully replaces the frontend rule's output for this case.
   useEffect(() => {
     if (trendChartQuery.data?.success && Array.isArray(trendChartQuery.data.data)) {
       if (!hasBackendLineInsight) {
@@ -213,9 +188,7 @@ const TrendChartPage = ({ expenses }) => {
         </div>
       </div>
 
-      {/* FE-001-T05 -- subtle affordance while the previous chart stays
-          visible (placeholderData) and a filter change is refetching a
-          new query key in the background. */}
+      {/* Keep the previous chart visible during refresh. */}
       {trendChartQuery.isFetching && trendChartQuery.isPlaceholderData && (
         <p className="chart-refreshing-indicator" role="status" aria-live="polite">
           Updating chart&hellip;
@@ -262,9 +235,7 @@ const TrendChartPage = ({ expenses }) => {
         </div>
       )}
 
-      {/* FE-001 -- explicit loading/error(+retry)/empty states only while a
-          filter is actually selected (trendChartQuery.enabled); "no filter
-          chosen yet" keeps its own message above, unrelated to the query. */}
+      {/* Show the empty state only after loading. */}
       {trendChartQuery.enabled && (
         <QueryState
           isLoading={trendChartQuery.isLoading}

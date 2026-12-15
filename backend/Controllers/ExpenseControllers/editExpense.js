@@ -1,3 +1,4 @@
+const { monthLabel } = require('../../utils/appCalendar');
 const mongoose = require('mongoose');
 const { UserModel, ExpenseModel } = require('../../config/Schemas');
 const { clearUserExpenseCache } = require('../../utils/expenseCache');
@@ -12,20 +13,7 @@ const INVALID_CATEGORY_RESPONSE = {
     errorCode: 'INVALID_CATEGORY',
 };
 
-// Remediation Workstream A -- edit-expense amount integrity. addexpense.js's
-function normalizeExpenseAmount(rawValue) {
-    if (typeof rawValue !== 'number' && typeof rawValue !== 'string') {
-        return null;
-    }
-    if (typeof rawValue === 'string' && rawValue.trim() === '') {
-        return null;
-    }
-    const normalized = Number(rawValue);
-    if (!Number.isFinite(normalized) || normalized <= 0) {
-        return null;
-    }
-    return normalized;
-}
+const { normalizeExpenseAmount } = require('../../utils/money');
 
 const INVALID_AMOUNT_RESPONSE = {
     success: false,
@@ -146,18 +134,20 @@ const editexpense = async (req, res) => {
         primaryWriteCommitted = true;
 
         // Reconstruct the post-update document for the API response by
-        const updatedExpense = { ...priorExpense.toObject(), ...updates };
+        const priorData = priorExpense.toObject();
+        const updatedExpense = { ...priorData, ...updates };
 
-        // Phase C.3 -- concurrent month-target discovery, unchanged in
+        // Compare with the expense returned by the write, since the initial read can be stale.
+        const categoryOnlyChange = !amountOrDateChanged &&
+            updates.expenseCategory !== undefined &&
+            updates.expenseCategory !== normalizeCategory(priorData.expenseCategory);
+
         const trueBudgetDates = [];
         if (amountOrDateChanged) {
-            trueBudgetDates.push(priorExpense.expenseDate);
-            const trueOldDate = new Date(priorExpense.expenseDate);
+            trueBudgetDates.push(priorData.expenseDate);
+            const trueOldDate = new Date(priorData.expenseDate);
             const trueNewDate = new Date(updatedExpense.expenseDate);
-            if (
-                trueOldDate.getMonth() !== trueNewDate.getMonth() ||
-                trueOldDate.getFullYear() !== trueNewDate.getFullYear()
-            ) {
+            if (monthLabel(trueOldDate) !== monthLabel(trueNewDate)) {
                 trueBudgetDates.push(trueNewDate);
             }
         }
@@ -169,6 +159,7 @@ const editexpense = async (req, res) => {
         const derivedData = await synchronizeAfterMutation({
             userId: user._id,
             budgetDates: trueBudgetDates,
+            categoryAlertDates: categoryOnlyChange ? [priorData.expenseDate] : trueBudgetDates,
             userWideToken: userWideReservation && userWideReservation.token,
             reportToken: reportReservation && reportReservation.token,
         });

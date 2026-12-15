@@ -1,12 +1,3 @@
-// IMP-001-T04 -- Services/ImportServices/importSessionService.js.
-// Same fast jest.doMock'd-collaborators pattern as
-// receiptIngestService.test.js: the ImportSession model and T05's
-// importSuggestionService are both mocked, so this suite proves the
-// service's own orchestration (validation, error codes, ownership
-// scoping, row decisions) rather than Mongoose or T05's suggestion
-// logic. importSuggestionService is mocked with {virtual: true} because
-// T05 may not have delivered the real file yet -- this suite must never
-// depend on it existing on disk.
 "use strict";
 
 const MODEL_PATH = "../models/ImportSession";
@@ -57,10 +48,6 @@ function makeSessionDoc(overrides = {}) {
   };
 }
 
-// Loads importSessionService.js fresh with the model and the suggestion
-// service both mocked. Each mock defaults to a plausible happy-path
-// implementation and can be overridden per test via the matching
-// *Impl option.
 function loadService({
   createImpl,
   findOneImpl,
@@ -75,7 +62,17 @@ function loadService({
   const sortMock = jest.fn(() => ({ limit: jest.fn(findImpl || (async () => [])) }));
   const find = jest.fn(() => ({ sort: sortMock }));
 
-  jest.doMock(MODEL_PATH, () => ({ create, findOne, find }));
+  const findOneAndUpdate = jest.fn(async (filter, { $set }) => {
+    const doc = await findOne({ _id: filter._id, userId: filter.userId });
+    if (!doc || doc.status !== filter.status) return null;
+    for (const [path, value] of Object.entries($set)) {
+      const keys = path.split(".");
+      const last = keys.pop();
+      keys.reduce((obj, key) => obj[key], doc)[last] = value;
+    }
+    return doc;
+  });
+  jest.doMock(MODEL_PATH, () => ({ create, findOne, find, findOneAndUpdate }));
 
   if (suggestionModuleThrows) {
     jest.doMock(
@@ -202,7 +199,7 @@ describe("createImportSessionPreview", () => {
         userId: USER_ID,
         originalFilename: "transactions.csv",
         fileBuffer: csvBuffer(VALID_CSV),
-        columnMapping: { date: "Date", merchant: "Merchant" }, // amount missing
+        columnMapping: { date: "Date", merchant: "Merchant" },
       })
     ).rejects.toMatchObject({ code: service.ERROR_CODES.INVALID_MAPPING });
     expect(mocks.create).not.toHaveBeenCalled();
@@ -288,6 +285,55 @@ describe("listImportSessionsSafeShape", () => {
 });
 
 describe("decideImportRow", () => {
+  test("preview resolves a suggestion and flags an uncategorized row after enrichment", async () => {
+    const { service } = loadService({ enrichImpl: async () => [
+      { suggestedCategory: "food" }, { suggestedCategory: null },
+    ] });
+    const preview = await service.createImportSessionPreview({
+      userId: USER_ID, fileBuffer: csvBuffer(VALID_CSV), columnMapping: { ...VALID_MAPPING, category: null },
+    });
+    expect(preview.rows[0]).toMatchObject({ resolvedCategory: "Food", validationErrors: [] });
+    expect(preview.rows[1].validationErrors).toEqual(["MISSING_CATEGORY"]);
+  });
+
+  test("a missing category blocks acceptance but still allows Skip", async () => {
+    const doc = makeSessionDoc();
+    doc.rows[0].mapped.expenseCategory = null;
+    const { service } = loadService({ findOneImpl: async () => doc });
+    const args = { userId: USER_ID, sessionId: SESSION_ID, rowIndex: 0 };
+    await expect(service.decideImportRow({ ...args, decision: "accept" }))
+      .rejects.toMatchObject({ code: "IMPORT_INVALID_ROW", validationErrors: ["MISSING_CATEGORY"] });
+    expect(doc.rows[0].decision).toBe("pending");
+    const result = await service.decideImportRow({ ...args, decision: "skip" });
+    expect(result.rows[0].decision).toBe("skip");
+  });
+
+  test("accept saves a corrected category without changing the CSV or hiding other errors", async () => {
+    const doc = makeSessionDoc();
+    const row = doc.rows[0];
+    row.mapped.expenseCategory = null;
+    row.suggestedCategory = "Food";
+    const { service } = loadService({ findOneImpl: async () => doc });
+    const args = { userId: USER_ID, sessionId: SESSION_ID, rowIndex: 0, decision: "accept" };
+    await expect(service.decideImportRow({ ...args, category: " " })).rejects.toMatchObject({ code: "IMPORT_INVALID_ROW" });
+    row.validationErrors = ["INVALID_AMOUNT"];
+    await expect(service.decideImportRow({ ...args, category: "utilities" }))
+      .rejects.toMatchObject({ validationErrors: ["INVALID_AMOUNT"] });
+    row.validationErrors = [];
+    const result = await service.decideImportRow({ ...args, category: "utilities" });
+    expect(result.rows[0].mapped.expenseCategory).toBe("Bills");
+    expect(result.rows[0].raw[3]).toBe("Groceries");
+  });
+
+  test("a commit that claims the preview before the edit prevents a late decision", async () => {
+    const doc = makeSessionDoc();
+    const findOneImpl = jest.fn().mockResolvedValueOnce(doc).mockResolvedValue({ ...doc, status: "committing" });
+    const { service } = loadService({ findOneImpl });
+    await expect(service.decideImportRow({ userId: USER_ID, sessionId: SESSION_ID, rowIndex: 0, decision: "accept" }))
+      .rejects.toMatchObject({ code: "IMPORT_SESSION_NOT_PREVIEWING" });
+    expect(doc.rows[0].decision).toBe("pending");
+  });
+
   test("happy path: sets the row's decision and saves", async () => {
     const doc = makeSessionDoc();
     const { service } = loadService({ findOneImpl: async () => doc });
@@ -295,7 +341,7 @@ describe("decideImportRow", () => {
     const result = await service.decideImportRow({ userId: USER_ID, sessionId: SESSION_ID, rowIndex: 0, decision: "accept" });
 
     expect(doc.rows[0].decision).toBe("accept");
-    expect(doc.save).toHaveBeenCalledTimes(1);
+    expect(result.rows[0].resolvedCategory).toBe("Groceries");
     expect(result.rows[0].decision).toBe("accept");
   });
 
@@ -334,7 +380,6 @@ describe("decideImportRow", () => {
     await expect(
       service.decideImportRow({ userId: USER_ID, sessionId: SESSION_ID, rowIndex: 0, decision: "pending" })
     ).rejects.toMatchObject({ code: service.ERROR_CODES.INVALID_DECISION });
-    // Rejected before the ownership-scoped lookup even runs.
     expect(mocks.findOne).not.toHaveBeenCalled();
 
     await expect(

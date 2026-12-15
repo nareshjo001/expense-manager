@@ -15,6 +15,15 @@ afterEach(() => {
 });
 
 describe("deleteSuccessToast", () => {
+  it("confirms deletion and directs the user to Receipts when unlinking is uncertain", () => {
+    deleteSuccessToast(true, true);
+    const [node, options] = toast.success.mock.calls[0];
+    const text = node.props.children.props.children;
+    expect(text).toContain("Expense deleted.");
+    expect(text).toContain("Open Receipts");
+    expect(options.autoClose).toBeGreaterThan(3000);
+  });
+
   it("defaults to the original 'Deleted Successfully!' text when called with no argument (backward compatible)", () => {
     deleteSuccessToast();
 

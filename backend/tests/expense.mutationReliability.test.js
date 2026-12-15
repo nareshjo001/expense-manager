@@ -1,4 +1,3 @@
-// Phase C -- Expense Mutation Reliability, Recovery, and Idempotency.
 "use strict";
 
 const jwt = require("jsonwebtoken");
@@ -10,27 +9,7 @@ const EXPENSE_CACHE_PATH = "../utils/expenseCache";
 const RECURRING_MODEL_PATH = "../models/RecurringExpense";
 const APP_PATH = "../app";
 
-// Every one of this file's 44 tests calls loadApp(), which does a fresh
-// jest.resetModules() + require(APP_PATH) so each test can swap its own
-// mock implementations of Schemas/syncRecoveryService/expenseCache/
-// RecurringExpense cleanly (see loadApp() below and the afterEach reset
-// above) -- that is deliberate test isolation, not something to remove.
-// The cost is that EVERY test re-walks app.js's full require graph
-// (express, helmet, cors, every Routes file, every Middleware, etc.)
-// from a cold module registry, not the cached one Node normally reuses.
-// Confirmed via two consecutive real runs on this repo's actual Windows
-// dev machine: this file alone took 67-98 seconds across its 44 tests
-// (no other test file requires app.js anywhere near that many times),
-// and a DIFFERENT specific test exceeded Jest's default 5000ms timeout
-// each run (not the same one twice) -- that pattern is a timing margin
-// being crossed by variable per-require I/O cost (Windows Defender or
-// similar real-time scanning is the most likely source of the variance),
-// not a hang in any one test's own logic. The actual controller code
-// under test (Controllers/ExpenseControllers/*.js) has no retry/backoff/
-// setTimeout of any kind on these paths -- confirmed by reading it -- so
-// there is nothing in the application code that a longer timeout could
-// be papering over here; it only accounts for this file's own, unusually
-// heavy per-test module-reload cost.
+// Each case reloads the app to isolate module mocks.
 jest.setTimeout(30000);
 
 const TEST_JWT_SECRET = "expense-mutation-reliability-test-secret";
@@ -85,7 +64,6 @@ const PENDING_REPORT_RESULT = {
   recoveryPending: true,
 };
 
-// Loads a fresh Express app with ../config/Schemas, ../Services/
 function loadApp({
   findByIdImpl,
   findOneImpl,
@@ -102,7 +80,6 @@ function loadApp({
   );
   const saveMock = jest.fn(saveImpl || (async function () {}));
 
-  // A minimal stand-in for `new ExpenseModel(doc)` -- config/Schemas.js's
   function ExpenseModelMock(doc) {
     Object.assign(this, doc);
     if (this.expenseDate !== undefined) {
@@ -111,7 +88,6 @@ function loadApp({
     this.save = saveMock;
   }
   ExpenseModelMock.findOne = findOneMock;
-  // Phase C.2 -- editExpense.js now requests `{new:false}` (the PRIOR
   const findOneAndUpdateBase = findOneAndUpdateImpl || (async () => null);
   ExpenseModelMock.findOneAndUpdate = jest.fn(async (...args) => {
     const result = await findOneAndUpdateBase(...args);
@@ -151,13 +127,11 @@ function loadApp({
       };
     }
   });
-  // Phase C.1 -- addexpense.js/editExpense.js/deleteExpense.js now also call
   const reserveMock = jest.fn(async () => ({
     budgetReservations: [{ month: new Date("2026-01-01T00:00:00.000Z"), token: "budget-token-1" }],
     reportReservation: { token: "report-token-1" },
     userWideReservation: { token: "user-wide-token-1" },
   }));
-  // Phase C.2 -- addexpense.js/editExpense.js/deleteExpense.js now also
   const abandonMock = jest.fn(async () => null);
   jest.doMock(SYNC_RECOVERY_SERVICE_PATH, () => ({
     synchronizeAfterMutation: synchronizeAfterMutationMock,
@@ -177,14 +151,16 @@ function loadApp({
     getCache: jest.fn(async () => null),
   }));
 
-  // Recurring-state authority remediation -- addexpense.js's replay path
   jest.doMock(RECURRING_MODEL_PATH, () => ({
     RecurringExpenseModel: { find: () => ({ lean: async () => [] }) },
   }));
 
+  const updateReceipts = jest.fn().mockResolvedValue({ acknowledged: true, modifiedCount: 0 });
+  jest.doMock("../models/Receipt", () => ({ updateMany: updateReceipts }));
   const app = require(APP_PATH);
   return {
     app,
+    updateReceipts,
     findByIdMock,
     findOneMock,
     ExpenseModelMock,
@@ -224,7 +200,6 @@ describe("POST /expense/add-expense -- primary failure is unaffected", () => {
     expect(res.body).toEqual({ message: "Internal Server Error", success: false });
     expect(saveMock).toHaveBeenCalledTimes(1);
     expect(synchronizeAfterMutationMock).not.toHaveBeenCalled();
-    // Phase C.4 requirement #1 -- a non-E11000 rejection does NOT
     expect(abandonMock).not.toHaveBeenCalled();
 
     consoleErrorSpy.mockRestore();
@@ -259,11 +234,8 @@ describe("POST /expense/add-expense -- primary failure is unaffected", () => {
       .set("Authorization", `Bearer ${signToken(USER_ID)}`)
       .send(validAddPayload());
 
-    // A conflicting winner -> 409, not 500, but the point under test is
-    // the abandon() call, which happens before that branch either way.
     expect(res.status).toBe(409);
     expect(saveMock).toHaveBeenCalledTimes(1);
-    // Phase C.4 requirement #1 -- E11000 is the one error shape MongoDB's
     expect(abandonMock).toHaveBeenCalledTimes(1);
     expect(abandonMock).toHaveBeenCalledWith(
       expect.objectContaining({ budgetTokens: ["budget-token-1"], reportToken: "report-token-1" })
@@ -323,7 +295,6 @@ describe("POST /expense/add-expense -- primary failure is unaffected", () => {
 
     expect(res.status).toBe(400);
     expect(res.body.success).toBe(false);
-    // Middlewares/AuthValidation.js's real expenseValidation ran (not a
     expect(findByIdMock).not.toHaveBeenCalled();
   });
 
@@ -335,7 +306,6 @@ describe("POST /expense/add-expense -- primary failure is unaffected", () => {
       .set("Authorization", `Bearer ${signToken(USER_ID)}`)
       .send(validAddPayload({ id: "client-generated-uuid-abc123" }));
 
-    // The exact same id string that passed real Joi validation is what
     expect(findOneMock).toHaveBeenCalledWith({ userId: USER_ID, id: "client-generated-uuid-abc123" });
   });
 });
@@ -386,9 +356,7 @@ describe("POST /expense/add-expense -- committed success, synchronized vs pendin
   });
 
   it("still returns 201 even if cache clearing rejects -- clearUserExpenseCache failing must not fail the request", async () => {
-    // utils/expenseCache.js's real clearUserExpenseCache never rejects (see
     const { app, synchronizeAfterMutationMock } = loadApp();
-    // no-op: this suite intentionally does not simulate a rejecting cache
     const res = await request(app)
       .post("/expense/add-expense")
       .set("Authorization", `Bearer ${signToken(USER_ID)}`)
@@ -417,7 +385,6 @@ describe("POST /expense/add-expense -- idempotency", () => {
       expenseCategory: "Food",
       expenseAmount: 5.5,
       expenseDate: "2026-01-15T00:00:00.000Z",
-      // Recurring-state authority remediation -- buildReplayResponse now
       isRecurring: false,
     };
     const { app, saveMock, synchronizeAfterMutationMock } = loadApp({
@@ -433,10 +400,7 @@ describe("POST /expense/add-expense -- idempotency", () => {
     expect(res.body.success).toBe(true);
     expect(res.body.replayed).toBe(true);
     expect(res.body.data).toEqual(existing);
-    // The replay path never constructs/saves a new document.
     expect(saveMock).not.toHaveBeenCalled();
-    // A replay still gets a genuine chance to resolve any derived-data work
-    // the ORIGINAL attempt left pending.
     expect(synchronizeAfterMutationMock).toHaveBeenCalledTimes(1);
   });
 
@@ -455,7 +419,6 @@ describe("POST /expense/add-expense -- idempotency", () => {
     const res = await request(app)
       .post("/expense/add-expense")
       .set("Authorization", `Bearer ${signToken(USER_ID)}`)
-      // Same id, but a different amount -- not a replay of the same logical add.
       .send(validAddPayload({ id: "conflict-attempt", expenseAmount: 999 }));
 
     expect(res.status).toBe(409);
@@ -472,12 +435,10 @@ describe("POST /expense/add-expense -- idempotency", () => {
       expenseCategory: "Food",
       expenseAmount: 5.5,
       expenseDate: "2026-01-15T00:00:00.000Z",
-      // Recurring-state authority remediation -- buildReplayResponse now
       isRecurring: false,
     };
     let call = 0;
     const { app, synchronizeAfterMutationMock } = loadApp({
-      // First lookup (pre-write check) finds nothing; a concurrent request
       findOneImpl: () => ({
         lean: jest.fn().mockImplementation(async () => {
           call += 1;
@@ -499,7 +460,6 @@ describe("POST /expense/add-expense -- idempotency", () => {
     expect(res.status).toBe(201);
     expect(res.body.replayed).toBe(true);
     expect(res.body.data).toEqual(winner);
-    // Never surfaced as a generic 500 / raw Mongo duplicate-key error.
     expect(res.body.message).not.toMatch(/E11000/);
     expect(synchronizeAfterMutationMock).toHaveBeenCalledTimes(1);
   });
@@ -509,7 +469,7 @@ describe("POST /expense/add-expense -- idempotency", () => {
       _id: "winner-doc",
       expenseName: "Coffee",
       expenseCategory: "Food",
-      expenseAmount: 999, // different from this request's payload
+      expenseAmount: 999,
       expenseDate: "2026-01-15T00:00:00.000Z",
     };
     let call = 0;
@@ -540,7 +500,7 @@ describe("POST /expense/add-expense -- idempotency", () => {
 describe("PUT /expense/update-expense -- primary failure is unaffected", () => {
   it("returns 404 and never runs derived-data sync when the expense does not belong to this user", async () => {
     const { app, synchronizeAfterMutationMock } = loadApp({
-      findOneImpl: () => Promise.resolve(null), // editExpense.js's own findOne has no .lean() chain
+      findOneImpl: () => Promise.resolve(null),
     });
 
     const res = await request(app)
@@ -557,7 +517,7 @@ describe("PUT /expense/update-expense -- primary failure is unaffected", () => {
   it("Phase C.3 requirement #4: the primary findOneAndUpdate never happens to match (already-deleted expense) -- this attempt's own write is KNOWN to have never occurred, so abandon() IS called", async () => {
     const { app, abandonMock } = loadApp({
       findOneImpl: () => Promise.resolve({ _id: EXPENSE_ID, expenseDate: new Date("2026-01-15T00:00:00.000Z") }),
-      findOneAndUpdateImpl: async () => null, // vanished between pre-read and this write
+      findOneAndUpdateImpl: async () => null,
     });
 
     const res = await request(app)
@@ -624,8 +584,7 @@ describe("PUT /expense/update-expense -- primary failure is unaffected", () => {
 
     expect(res.status).toBe(500);
     expect(synchronizeAfterMutationMock).not.toHaveBeenCalled();
-    // The rejection does not prove the update never landed -- the
-    // reservation must survive.
+    // A rejected update may already have committed.
     expect(abandonMock).not.toHaveBeenCalled();
   });
 });
@@ -661,7 +620,6 @@ describe("PUT /expense/update-expense -- committed success, synchronized vs pend
     expect(res.body.success).toBe(true);
     expect(res.body.derivedData).toEqual(SYNCHRONIZED_RESULT);
     expect(res.body.replayed).toBe(false);
-    // Phase C.3 -- editExpense.js no longer makes a pre-write budgetDates
     expect(synchronizeAfterMutationMock).toHaveBeenCalledWith(
       expect.objectContaining({
         userId: USER_ID,
@@ -701,13 +659,11 @@ describe("PUT /expense/update-expense -- committed success, synchronized vs pend
       .send({ expenseDate: "2026-02-01" });
 
     expect(res.status).toBe(200);
-    // Phase C.3 -- editExpense.js now reserves a single BROAD,
     expect(reserveMock).toHaveBeenCalledWith({
       userId: USER_ID,
       reserveUserWide: true,
       reserveReport: true,
     });
-    // The final recompute target is the TRUE discovered month(s) only
     expect(synchronizeAfterMutationMock).toHaveBeenCalledWith(
       expect.objectContaining({
         userId: USER_ID,
@@ -766,7 +722,6 @@ describe("DELETE /expense/delete-expense -- primary failure is unaffected", () =
 describe("DELETE /expense/delete-expense -- committed success, synchronized vs pending", () => {
   const deletedExpense = { _id: EXPENSE_ID, expenseDate: new Date("2026-01-15T00:00:00.000Z") };
 
-  // Phase C.1 -- deleteExpense.js now performs a PRE-delete read (to learn
   function loadDeleteApp(overrides = {}) {
     return loadApp({
       findOneImpl: () => ({ lean: jest.fn().mockResolvedValue(deletedExpense) }),
@@ -774,6 +729,38 @@ describe("DELETE /expense/delete-expense -- committed success, synchronized vs p
       ...overrides,
     });
   }
+
+  it("detaches receipts by owner and expense only after a confirmed delete", async () => {
+    const { app, updateReceipts, ExpenseModelMock } = loadDeleteApp();
+    await request(app).delete("/expense/delete-expense")
+      .set("Authorization", `Bearer ${signToken(USER_ID)}`).send({ id: EXPENSE_ID }).expect(200);
+    expect(updateReceipts).toHaveBeenCalledWith(
+      { userId: USER_ID, linkedExpenseId: EXPENSE_ID },
+      { $set: { linkedExpenseId: null, linkedAt: null } }
+    );
+    expect(ExpenseModelMock.findOneAndDelete.mock.invocationCallOrder[0])
+      .toBeLessThan(updateReceipts.mock.invocationCallOrder[0]);
+  });
+
+  it("retries only the receipt update after a temporary failure", async () => {
+    const { app, updateReceipts, ExpenseModelMock } = loadDeleteApp();
+    updateReceipts.mockRejectedValueOnce(new Error("lost response"));
+    const res = await request(app).delete("/expense/delete-expense")
+      .set("Authorization", `Bearer ${signToken(USER_ID)}`).send({ id: EXPENSE_ID }).expect(200);
+    expect(res.body.receiptUnlinkPending).toBeUndefined();
+    expect(updateReceipts).toHaveBeenCalledTimes(2);
+    expect(updateReceipts.mock.calls[1]).toEqual(updateReceipts.mock.calls[0]);
+    expect(ExpenseModelMock.findOneAndDelete).toHaveBeenCalledTimes(1);
+  });
+
+  it("keeps a confirmed delete successful but reports failed receipt cleanup", async () => {
+    const { app, updateReceipts, synchronizeAfterMutationMock } = loadDeleteApp();
+    updateReceipts.mockRejectedValue(new Error("receipt store unavailable"));
+    const res = await request(app).delete("/expense/delete-expense")
+      .set("Authorization", `Bearer ${signToken(USER_ID)}`).send({ id: EXPENSE_ID }).expect(200);
+    expect(res.body).toMatchObject({ success: true, receiptUnlinkPending: true });
+    expect(synchronizeAfterMutationMock).toHaveBeenCalledTimes(1);
+  });
 
   it("returns 200 with a synchronized derivedData object, targeting the deleted expense's month", async () => {
     const { app, synchronizeAfterMutationMock, reserveMock } = loadDeleteApp();
@@ -790,7 +777,6 @@ describe("DELETE /expense/delete-expense -- committed success, synchronized vs p
       derivedData: SYNCHRONIZED_RESULT,
       replayed: false,
     });
-    // Phase C.3 -- deleteExpense.js now takes a single BROAD,
     expect(reserveMock).toHaveBeenCalledWith({
       userId: USER_ID,
       reserveUserWide: true,
@@ -824,7 +810,7 @@ describe("DELETE /expense/delete-expense -- committed success, synchronized vs p
   });
 
   it("Phase C.3 requirement #4: the document vanishes between the pre-read and the actual delete -- this attempt's own write is KNOWN to have never occurred, so abandon() IS called", async () => {
-    const { app, abandonMock } = loadDeleteApp({ findOneAndDeleteImpl: async () => null });
+    const { app, abandonMock, updateReceipts } = loadDeleteApp({ findOneAndDeleteImpl: async () => null });
 
     const res = await request(app)
       .delete("/expense/delete-expense")
@@ -832,6 +818,7 @@ describe("DELETE /expense/delete-expense -- committed success, synchronized vs p
       .send({ id: EXPENSE_ID });
 
     expect(res.status).toBe(404);
+    expect(updateReceipts).not.toHaveBeenCalled();
     expect(abandonMock).toHaveBeenCalledTimes(1);
     expect(abandonMock).toHaveBeenCalledWith(
       expect.objectContaining({ userWideToken: "user-wide-token-1", reportToken: "report-token-1" })
@@ -857,7 +844,7 @@ describe("DELETE /expense/delete-expense -- committed success, synchronized vs p
   });
 
   it("Phase C.4: findOneAndDelete itself REJECTS (ambiguous -- Mongo may have applied the delete and lost the ack) -- abandon() must NEVER be called", async () => {
-    const { app, abandonMock, synchronizeAfterMutationMock } = loadDeleteApp({
+    const { app, abandonMock, synchronizeAfterMutationMock, updateReceipts } = loadDeleteApp({
       findOneAndDeleteImpl: async () => {
         throw new Error("simulated network/write-concern failure -- outcome unknown");
       },
@@ -870,8 +857,8 @@ describe("DELETE /expense/delete-expense -- committed success, synchronized vs p
 
     expect(res.status).toBe(500);
     expect(synchronizeAfterMutationMock).not.toHaveBeenCalled();
-    // The rejection does not prove the delete never landed -- the
-    // reservation must survive.
+    expect(updateReceipts).not.toHaveBeenCalled();
+    // A rejected delete may already have committed.
     expect(abandonMock).not.toHaveBeenCalled();
   });
 });

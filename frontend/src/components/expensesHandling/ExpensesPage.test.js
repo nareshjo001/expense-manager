@@ -38,16 +38,8 @@ jest.mock("../contexts/ai-contexts/ExpenseInsightsContext", () => ({
 
 jest.mock("../insights/InlineExpenseInsight", () => () => null);
 
-// BUD-001-T05 -- CategoryBudgets has its own suite (budget/CategoryBudgets.test.js)
-// and needs a QueryClientProvider; not under test here.
 jest.mock("./budget/CategoryBudgets", () => () => null);
 
-// EXP-002-T06 -- ExpensesPage now reads/writes the URL via useSearchParams.
-// Mocked wholesale (this codebase's established pattern for
-// react-router-dom -- see AddExpense.test.js/App.startup.test.js) rather
-// than wrapping in a real Router: these tests don't exercise URL
-// persistence, so an empty, inert pair keeps existing behavior unchanged.
-// See ExpensesPage.urlState.test.js for the dedicated URL-sync tests.
 jest.mock("react-router-dom", () => ({
   useSearchParams: () => [new URLSearchParams(), jest.fn()],
 }), { virtual: true });
@@ -80,7 +72,6 @@ describe("ExpensesPage progressive rendering", () => {
       isInsightReady: false,
     });
 
-    // Inert by default -- these existing tests all use the default (last-week) filter, so the custom-mode infinite query stays disabled/unused.
     useInfiniteExpensesQuery.mockReturnValue({
       data: undefined,
       isLoading: false,
@@ -93,6 +84,20 @@ describe("ExpensesPage progressive rendering", () => {
   afterEach(() => {
     cleanup();
     delete window.IntersectionObserver;
+  });
+
+  it("totals the displayed paise for legacy and minor-unit rows", () => {
+    const data = [
+      { ...makeExpense(1), expenseAmount: 1.005 },
+      { ...makeExpense(2), expenseAmount: 1.005 },
+      { ...makeExpense(3), expenseAmount: 1, expenseAmountMinor: 125 },
+    ];
+    useExpensesQuery.mockReturnValue({
+      data: { success: true, data, previousData: [], weeklyData: [] },
+      isLoading: false, dataUpdatedAt: 1,
+    });
+    render(<ExpensesPage onDelete={jest.fn()} setIsEdit={jest.fn()} />);
+    expect(screen.getByText("Total ₹3.27")).toBeInTheDocument();
   });
 
   it("renders the first batch and appends the next batch before the user reaches the list end", () => {

@@ -7,9 +7,11 @@ export const useDecideImportRowMutation = () => {
   const queryClient = useQueryClient();
 
   return useMutation({
-    mutationFn: ({ id, rowIndex, decision }) => decideImportRow(id, rowIndex, decision),
-    onSuccess: (_data, { id }) => {
-      queryClient.invalidateQueries({ queryKey: queryKeys.imports.detail(id) });
+    mutationFn: ({ id, rowIndex, decision, category }) => decideImportRow(id, rowIndex, decision, category),
+    onMutate: ({ id }) => queryClient.cancelQueries({ queryKey: queryKeys.imports.detail(id) }),
+    onSuccess: (result, { id }) => {
+      // PATCH returns the whole preview, including the normalized category.
+      queryClient.setQueryData(queryKeys.imports.detail(id), result);
     },
   });
 };

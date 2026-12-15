@@ -44,11 +44,12 @@ const fileFilter = (req, file, cb) => {
   }
 };
 
+// Both CSV endpoints keep the original exclusive size limit.
 const importHeadersUpload = multer({
   storage: multer.memoryStorage(),
   fileFilter,
   limits: {
-    fileSize: MAX_IMPORT_FILE_BYTES,
+    fileSize: MAX_IMPORT_FILE_BYTES - 1,
     files: 1,
     fields: 0,
   },
@@ -58,7 +59,7 @@ const importSessionUpload = multer({
   storage: multer.memoryStorage(),
   fileFilter,
   limits: {
-    fileSize: MAX_IMPORT_FILE_BYTES,
+    fileSize: MAX_IMPORT_FILE_BYTES - 1,
     files: 1,
     fields: 1,
   },

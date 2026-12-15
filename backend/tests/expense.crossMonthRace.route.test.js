@@ -1,4 +1,3 @@
-// Phase C.3, requirement #1: the post-write corrective-reservation gap is
 "use strict";
 
 const jwt = require("jsonwebtoken");
@@ -50,7 +49,6 @@ const JAN = "2026-01-15";
 const FEB = "2026-02-10";
 const MAR = "2026-03-05";
 
-// Stateful in-memory ExpenseModel, keyed by _id -- actually stores/mutates
 function makeExpenseModel(seedDocs) {
   const store = new Map();
   for (const doc of seedDocs) {
@@ -82,7 +80,6 @@ function makeExpenseModel(seedDocs) {
       onUpdatePaused = onPaused;
     },
     findOne: (filter) => {
-      // Supports BOTH direct await (editExpense.js's own pre-read has no
       return {
         lean: async () => readMatching(filter),
         then: (resolve, reject) => {
@@ -143,7 +140,6 @@ function loadApp({ seedDocs } = {}) {
     IncomeModel: {},
   }));
 
-  // Phase C.3 -- reserve() no longer takes budgetDates from edit/delete;
   let reserveCallCounter = 0;
   const reserveMock = jest.fn(async ({ reserveUserWide, reserveReport } = {}) => {
     reserveCallCounter += 1;
@@ -154,7 +150,6 @@ function loadApp({ seedDocs } = {}) {
   });
   const abandonMock = jest.fn(async () => null);
 
-  // Phase C.2/C.3 -- call-index-based throw control, NOT an unconditional
   const syncControl = { throwOnCallIndex: null, callCount: 0 };
   const synchronizeAfterMutationMock = jest.fn(async () => {
     const myIndex = syncControl.callCount;
@@ -182,11 +177,13 @@ function loadApp({ seedDocs } = {}) {
     getCache: jest.fn(async () => null),
   }));
 
-  // Recurring-state authority remediation -- editExpense.js now calls
   jest.doMock(RECURRING_MODEL_PATH, () => ({
     RecurringExpenseModel: { find: () => ({ lean: async () => [] }) },
   }));
 
+  jest.doMock("../models/Receipt", () => ({
+    updateMany: jest.fn().mockResolvedValue({ acknowledged: true, modifiedCount: 0 }),
+  }));
   const app = require(APP_PATH);
   return { app, ExpenseModelMock, reserveMock, abandonMock, synchronizeAfterMutationMock, syncControl };
 }
@@ -203,7 +200,6 @@ describe("Phase C.3 -- DELETE race: pre-read goes stale because a concurrent edi
     const reachedGate = deferred();
     ExpenseModelMock.__armDeleteGate(gate.promise, () => reachedGate.resolve());
 
-    // Delete A: reserves BEFORE its own findOneAndDelete call (the pre-read
     const deletePromise = request(app)
       .delete("/expense/delete-expense")
       .set("Authorization", authHeader())
@@ -212,8 +208,7 @@ describe("Phase C.3 -- DELETE race: pre-read goes stale because a concurrent edi
 
     await reachedGate.promise;
 
-    // Edit B runs to FULL completion while Delete A is parked -- moves the
-    // SAME expense from January to February and finishes its own sync.
+    // Finish the edit while the delete is paused.
     const editBRes = await request(app)
       .put("/expense/update-expense")
       .query({ editID: EXPENSE_ID })
@@ -222,22 +217,17 @@ describe("Phase C.3 -- DELETE race: pre-read goes stale because a concurrent edi
     expect(editBRes.status).toBe(200);
     expect(ExpenseModelMock._store.get(EXPENSE_ID).expenseDate.toISOString().slice(0, 7)).toBe("2026-02");
 
-    // Resume Delete A -- it now deletes the document as it TRULY is
-    // (February), not as it was pre-read (January).
     gate.resolve();
     const deleteRes = await deletePromise;
 
     expect(deleteRes.status).toBe(200);
     expect(deleteRes.body.success).toBe(true);
-    // The document is gone.
     expect(ExpenseModelMock._store.has(EXPENSE_ID)).toBe(false);
 
-    // reserve() was called exactly ONCE per request, with reserveUserWide,
     const deleteAReserveCall = reserveMock.mock.calls.find((call) => call[0].reserveUserWide);
     expect(deleteAReserveCall).toBeDefined();
     expect(deleteAReserveCall[0]).not.toHaveProperty("budgetDates");
 
-    // The ACTUAL recompute target -- what actually gets recalculated -- is
     const finalSyncCall = synchronizeAfterMutationMock.mock.calls[synchronizeAfterMutationMock.mock.calls.length - 1][0];
     const syncedMonths = finalSyncCall.budgetDates.map((d) => (d instanceof Date ? d : new Date(d)).toISOString().slice(0, 7));
     expect(syncedMonths).toEqual(["2026-02"]);
@@ -248,7 +238,6 @@ describe("Phase C.3 -- DELETE race: pre-read goes stale because a concurrent edi
     const { app, ExpenseModelMock, reserveMock, abandonMock, syncControl } = loadApp({
       seedDocs: [{ _id: EXPENSE_ID, userId: USER_ID, expenseDate: JAN, expenseName: "Rent", expenseCategory: "Housing", expenseAmount: 500 }],
     });
-    // Edit B (run to completion below) makes exactly one
     syncControl.throwOnCallIndex = 1;
 
     const gate = deferred();
@@ -268,17 +257,14 @@ describe("Phase C.3 -- DELETE race: pre-read goes stale because a concurrent edi
       .query({ editID: EXPENSE_ID })
       .set("Authorization", authHeader())
       .send({ expenseDate: FEB });
-    expect(editBRes.status).toBe(200); // B is unaffected by A's later, targeted failure
+    expect(editBRes.status).toBe(200);
 
     gate.resolve();
     const deleteRes = await deletePromise;
 
-    // The primary delete itself is unaffected by the downstream sync
     expect(deleteRes.status).toBe(500);
-    // The document is still gone -- the primary write committed.
     expect(ExpenseModelMock._store.has(EXPENSE_ID)).toBe(false);
 
-    // Phase C.3 requirement #4: deleteExpense.js's primaryWriteCommitted
     expect(abandonMock).not.toHaveBeenCalled();
   });
 });
@@ -291,10 +277,8 @@ describe("Phase C.3 -- EDIT race: A's pre-read goes stale because a concurrent e
 
     const gate = deferred();
     const reachedGate = deferred();
-    // Edit A is the FIRST findOneAndUpdate call issued against this model
     ExpenseModelMock.__armUpdateGate(0, gate.promise, () => reachedGate.resolve());
 
-    // Edit A: reserves BEFORE its own findOneAndUpdate call (a single
     const editAPromise = request(app)
       .put("/expense/update-expense")
       .query({ editID: EXPENSE_ID })
@@ -304,8 +288,7 @@ describe("Phase C.3 -- EDIT race: A's pre-read goes stale because a concurrent e
 
     await reachedGate.promise;
 
-    // Edit B runs to FULL completion while Edit A is parked -- moves the
-    // SAME expense from January to February.
+    // Finish the second edit before the first resumes.
     const editBRes = await request(app)
       .put("/expense/update-expense")
       .query({ editID: EXPENSE_ID })
@@ -314,22 +297,18 @@ describe("Phase C.3 -- EDIT race: A's pre-read goes stale because a concurrent e
     expect(editBRes.status).toBe(200);
     expect(ExpenseModelMock._store.get(EXPENSE_ID).expenseDate.toISOString().slice(0, 7)).toBe("2026-02");
 
-    // Resume Edit A -- its own findOneAndUpdate now runs against the
-    // document as it TRULY is (February), moving it to March.
     gate.resolve();
     const editARes = await editAPromise;
 
     expect(editARes.status).toBe(200);
     expect(ExpenseModelMock._store.get(EXPENSE_ID).expenseDate.toISOString().slice(0, 7)).toBe("2026-03");
 
-    // reserve() was called exactly ONCE per request (Edit A's own call),
     const editACalls = reserveMock.mock.calls.filter((call) => call[0].reserveUserWide);
     expect(editACalls.length).toBeGreaterThanOrEqual(1);
     for (const call of editACalls) {
       expect(call[0]).not.toHaveProperty("budgetDates");
     }
 
-    // The FINAL synchronizeAfterMutation call for Edit A must cover BOTH
     const editASyncCall = synchronizeAfterMutationMock.mock.calls[synchronizeAfterMutationMock.mock.calls.length - 1][0];
     const syncedMonths = new Set(
       editASyncCall.budgetDates.map((d) => (d instanceof Date ? d : new Date(d)).toISOString().slice(0, 7))
@@ -342,7 +321,6 @@ describe("Phase C.3 -- EDIT race: A's pre-read goes stale because a concurrent e
     const { app, ExpenseModelMock, reserveMock, abandonMock, syncControl } = loadApp({
       seedDocs: [{ _id: EXPENSE_ID, userId: USER_ID, expenseDate: JAN, expenseName: "Rent", expenseCategory: "Housing", expenseAmount: 500 }],
     });
-    // Edit B (run to completion below) makes exactly one
     syncControl.throwOnCallIndex = 1;
 
     const gate = deferred();
@@ -363,16 +341,14 @@ describe("Phase C.3 -- EDIT race: A's pre-read goes stale because a concurrent e
       .query({ editID: EXPENSE_ID })
       .set("Authorization", authHeader())
       .send({ expenseDate: FEB });
-    expect(editBRes.status).toBe(200); // B is unaffected by A's later, targeted failure
+    expect(editBRes.status).toBe(200);
 
     gate.resolve();
     const editARes = await editAPromise;
 
     expect(editARes.status).toBe(500);
-    // The primary write itself committed -- the document moved to March.
     expect(ExpenseModelMock._store.get(EXPENSE_ID).expenseDate.toISOString().slice(0, 7)).toBe("2026-03");
 
-    // Phase C.3 requirement #4: editExpense.js's primaryWriteCommitted flag
     expect(abandonMock).not.toHaveBeenCalled();
   });
 });

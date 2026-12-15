@@ -1,10 +1,4 @@
-// BUD-001-T07 -- boundary and normalization tests for
-// Services/BudgetServices/categoryBudgetContract.js (invariants I2-I4, I6,
-// I10, I14 in docs/budgets/BUD-001-T01-category-budget-invariants.md).
-//
-// Tests marked "Regression" pin two contract bugs these tests originally
-// found (float-tolerance decimal check; status from rounded utilization),
-// both fixed in categoryBudgetContract.js.
+process.env.APP_TIME_ZONE = Intl.DateTimeFormat().resolvedOptions().timeZone;
 
 const contract = require("../Services/BudgetServices/categoryBudgetContract");
 const { STATUS_THRESHOLDS, calculateBudgetStatus } = require("../analytics/analyzers/budgetAnalyzer");
@@ -34,18 +28,18 @@ const {
 
 describe("contract constants", () => {
   it("match the documented invariants", () => {
-    expect(CONTRACT_VERSION).toBe(1); // I16
-    expect(ROLLOVER_POLICY).toBe("none"); // I11
-    expect(MAX_CATEGORY_LENGTH).toBe(50); // I3
-    expect(MAX_AMOUNT_RUPEES).toBe(1000000000); // I4
-    expect(WRITABLE_MONTHS_AHEAD).toBe(11); // I6
-    expect(contract.MAX_CATEGORY_BUDGETS_PER_MONTH).toBe(25); // I5
-    expect(ALERT_LEVELS).toEqual({ NONE: 0, CRITICAL: 1, OVERSPENT: 2 }); // I14
+    expect(CONTRACT_VERSION).toBe(1);
+    expect(ROLLOVER_POLICY).toBe("none");
+    expect(MAX_CATEGORY_LENGTH).toBe(50);
+    expect(MAX_AMOUNT_RUPEES).toBe(1000000000);
+    expect(WRITABLE_MONTHS_AHEAD).toBe(11);
+    expect(contract.MAX_CATEGORY_BUDGETS_PER_MONTH).toBe(25);
+    expect(ALERT_LEVELS).toEqual({ NONE: 0, CRITICAL: 1, OVERSPENT: 2 });
   });
 });
 
 describe("month helpers", () => {
-  it("formatMonth/currentMonth use server-local, zero-padded YYYY-MM", () => {
+  it("formatMonth/currentMonth use the configured, zero-padded YYYY-MM", () => {
     expect(formatMonth(new Date(2026, 0, 1))).toBe("2026-01");
     expect(currentMonth(new Date(2026, 8, 30, 23, 59, 59))).toBe("2026-09");
     expect(currentMonth(new Date(2026, 11, 31, 23, 59, 59, 999))).toBe("2026-12");
@@ -104,12 +98,12 @@ describe("isWritableMonth (I6)", () => {
   const now = new Date(2026, 8, 26, 12);
 
   it.each([
-    ["2026-09", true], // current
-    ["2026-10", true], // +1
-    ["2027-08", true], // +11
-    ["2027-09", false], // +12
-    ["2026-08", false], // -1
-    ["2025-09", false], // -12
+    ["2026-09", true],
+    ["2026-10", true],
+    ["2027-08", true],
+    ["2027-09", false],
+    ["2026-08", false],
+    ["2025-09", false],
   ])("%s -> %s (now = Sep 2026)", (month, expected) => {
     expect(isWritableMonth(month, now)).toBe(expected);
   });
@@ -118,8 +112,8 @@ describe("isWritableMonth (I6)", () => {
     const decEnd = new Date(2026, 11, 31, 23, 59, 59, 999);
     expect(isWritableMonth("2026-12", decEnd)).toBe(true);
     expect(isWritableMonth("2027-01", decEnd)).toBe(true);
-    expect(isWritableMonth("2027-11", decEnd)).toBe(true); // +11
-    expect(isWritableMonth("2027-12", decEnd)).toBe(false); // +12
+    expect(isWritableMonth("2027-11", decEnd)).toBe(true);
+    expect(isWritableMonth("2027-12", decEnd)).toBe(false);
     expect(isWritableMonth("2026-11", decEnd)).toBe(false);
   });
 
@@ -127,8 +121,8 @@ describe("isWritableMonth (I6)", () => {
     const janStart = new Date(2027, 0, 1, 0, 0, 0);
     expect(isWritableMonth("2026-12", janStart)).toBe(false);
     expect(isWritableMonth("2027-01", janStart)).toBe(true);
-    expect(isWritableMonth("2027-12", janStart)).toBe(true); // +11
-    expect(isWritableMonth("2028-01", janStart)).toBe(false); // +12
+    expect(isWritableMonth("2027-12", janStart)).toBe(true);
+    expect(isWritableMonth("2028-01", janStart)).toBe(false);
   });
 });
 
@@ -184,7 +178,6 @@ describe("normalizeBudgetCategory (I2, I3)", () => {
 
   it("measures length AFTER normalization (trim + whitespace collapse)", () => {
     expect(normalizeBudgetCategory(`   ${"a".repeat(50)}   `).ok).toBe(true);
-    // 25 + 1 + 24 = 50 once the run of spaces collapses to one.
     expect(normalizeBudgetCategory(`${"a".repeat(25)}          ${"b".repeat(24)}`).ok).toBe(true);
     expect(normalizeBudgetCategory(`${"a".repeat(25)}          ${"b".repeat(25)}`).ok).toBe(false);
   });
@@ -198,8 +191,8 @@ describe("parseBudgetAmount (I4)", () => {
     ["250", 250, 25000],
     ["  250  ", 250, 25000],
     ["1,500.50", 1500.5, 150050],
-    ["1,500.500", 1500.5, 150050], // trailing zero: still 2 dp in value
-    ["1,00,000", 100000, 10000000], // Indian digit grouping
+    ["1,500.500", 1500.5, 150050],
+    ["1,00,000", 100000, 10000000],
     [19.99, 19.99, 1999],
     [0.29, 0.29, 29],
     [1.15, 1.15, 115],
@@ -258,10 +251,6 @@ describe("parseBudgetAmount (I4)", () => {
     expect(parseBudgetAmount(raw)).toEqual({ ok: false, reason: ERROR_CODES.INVALID_AMOUNT });
   });
 
-  // Regression (found by these boundary tests): the "more than 2 decimal
-  // places" check used an absolute float tolerance on value * 100, which
-  // rejected ~8% of valid 2-dp amounts above ~2^27 rupees. It now counts
-  // decimals on the text.
   it.each([["140000001.11"], ["279733020.84"], ["683447490.07"], [279733020.84], ["999999999.99"]])(
     "accepts in-range 2-dp amount %p",
     (raw) => {
@@ -323,15 +312,9 @@ describe("statusFor (I10 -- reuses budgetAnalyzer.STATUS_THRESHOLDS)", () => {
     }
   });
 
-  // Regression (found by these boundary tests): classifying the 2-dp
-  // ROUNDED utilization reported spend 1 paisa over a large allocation as
-  // "Critical" (it rounds to exactly 100.00%). statusForMinor/
-  // alertLevelForMinor classify the exact integer ratio instead and are what
-  // the analyzer and alert service use.
   it("statusForMinor: 1 paisa over a large allocation is Overspent", () => {
     expect(statusForMinor(10000001, 10000000)).toBe("Overspent");
     expect(alertLevelForMinor(10000001, 10000000)).toBe(ALERT_LEVELS.OVERSPENT);
-    // the display value still rounds -- which is exactly why it must not drive status
     expect(utilizationPercent(10000001, 10000000)).toBe(100);
   });
 

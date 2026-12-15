@@ -1,10 +1,3 @@
-// PRV-001-T06 -- Tier B hard-deletion steps (ADR-0007). Under test: that
-// each step deletes from the right model, scoped by the right ownership
-// field -- `userId` for most collections, but `user` for FinancialReport/
-// PendingSync/SiaSession/SiaMessage/SiaRequest, confirmed by reading each
-// model file directly (see accountDeletionTierBSteps.js's module comment)
-// -- and that `delete-user` is the last entry in TIER_B_STEPS, since
-// ADR-0007 requires `users` to be deleted after everything else.
 "use strict";
 
 const SCHEMAS_PATH = "../config/Schemas";
@@ -27,6 +20,14 @@ function makeDeleteManyModel() {
 
 function loadModule() {
   jest.resetModules();
+
+  jest.doMock("../utils/jobLease", () => ({ runWithLease: jest.fn() }));
+  jest.doMock("fs/promises", () => ({ unlink: jest.fn() }));
+  jest.doMock("../models/ImportSession", () => makeDeleteManyModel());
+  jest.doMock("../models/ExportRequest", () => makeDeleteManyModel());
+  jest.doMock("../models/NotificationPreference", () => makeDeleteManyModel());
+  jest.doMock("../models/SiaPreference", () => makeDeleteManyModel());
+  jest.doMock("../models/AiSummaryPreference", () => makeDeleteManyModel());
 
   const ExpenseModel = makeDeleteManyModel();
   const IncomeModel = makeDeleteManyModel();
@@ -59,9 +60,6 @@ function loadModule() {
   const SiaRequest = makeDeleteManyModel();
   jest.doMock(SIA_REQUEST_PATH, () => SiaRequest);
 
-  // Receipt is find()+select()+lean()-queried (not deleteMany'd directly --
-  // see deleteReceiptsStep's own comment on why), so its fake needs a
-  // chainable find(), plus deleteMany for the actual document removal.
   const receiptDocs = [];
   const Receipt = {
     __docs: receiptDocs,
@@ -70,7 +68,7 @@ function loadModule() {
         lean: jest.fn(async () => receiptDocs),
       })),
     })),
-    deleteMany: jest.fn(async () => ({ deletedCount: receiptDocs.length })),
+    deleteOne: jest.fn(async () => ({ deletedCount: 1 })),
   };
   jest.doMock(RECEIPT_PATH, () => Receipt);
 
@@ -169,40 +167,29 @@ describe("OCR-004 deleteReceiptsStep -- blob + document cleanup", () => {
     expect(deleteReceiptObject).toHaveBeenCalledWith("aaaaaaaaaaaaaaaaaaaaaaaa");
     expect(deleteReceiptObject).toHaveBeenCalledWith("bbbbbbbbbbbbbbbbbbbbbbbb");
     expect(deleteReceiptObject).toHaveBeenCalledTimes(2);
-    expect(models.Receipt.deleteMany).toHaveBeenCalledWith({ userId: "user-1" });
+    expect(models.Receipt.deleteOne).toHaveBeenCalledTimes(2);
+    for (const doc of models.Receipt.__docs) {
+      expect(models.Receipt.deleteOne).toHaveBeenCalledWith({ ...doc, userId: "user-1" });
+    }
   });
 
-  test("a single failed storage delete is logged, never thrown -- the document delete still runs", async () => {
-    const { models, deleteReceiptsStep } = loadModule();
+  test("retains the failing image reference after a partial cleanup", async () => {
+    const { models, deleteReceiptsStep, deleteReceiptObject } = loadModule();
     models.Receipt.__docs.push(
       { _id: "receipt-1", storageKey: "aaaaaaaaaaaaaaaaaaaaaaaa" },
       { _id: "receipt-2", storageKey: "bbbbbbbbbbbbbbbbbbbbbbbb" }
     );
-
-    const { deleteReceiptObject: failingDelete } = require(RECEIPT_STORAGE_ADAPTER_PATH);
-    failingDelete.mockImplementationOnce(async () => { throw new Error("storage unreachable"); });
-
-    const consoleErrorSpy = jest.spyOn(console, "error").mockImplementation(() => {});
-
-    // Must not throw -- accountDeletionOrchestrator.js's purgeUser() aborts
-    // the ENTIRE Tier B sequence for this user at the first step that
-    // throws, and delete-user (the step that must always eventually run)
-    // comes after this one. A single unreachable blob must never be able
-    // to block a whole account deletion.
-    await expect(deleteReceiptsStep("user-1")).resolves.toBeUndefined();
-
-    expect(failingDelete).toHaveBeenCalledTimes(2);
-    expect(models.Receipt.deleteMany).toHaveBeenCalledWith({ userId: "user-1" });
-    expect(consoleErrorSpy).toHaveBeenCalled();
-
-    consoleErrorSpy.mockRestore();
+    deleteReceiptObject.mockResolvedValueOnce(undefined).mockRejectedValueOnce(new Error("storage unreachable"));
+    await expect(deleteReceiptsStep("user-1")).rejects.toThrow("Receipt storage cleanup incomplete");
+    expect(models.Receipt.deleteOne).toHaveBeenCalledTimes(1);
+    expect(models.Receipt.deleteOne).toHaveBeenCalledWith({ ...models.Receipt.__docs[0], userId: "user-1" });
   });
 
   test("no receipts for this user -- a no-op, not an error", async () => {
     const { models, deleteReceiptObject, deleteReceiptsStep } = loadModule();
     await expect(deleteReceiptsStep("user-1")).resolves.toBeUndefined();
     expect(deleteReceiptObject).not.toHaveBeenCalled();
-    expect(models.Receipt.deleteMany).toHaveBeenCalledWith({ userId: "user-1" });
+    expect(models.Receipt.deleteOne).not.toHaveBeenCalled();
   });
 });
 
@@ -212,10 +199,12 @@ describe("PRV-001-T06 TIER_B_STEPS ordering contract", () => {
     expect(TIER_B_STEPS[TIER_B_STEPS.length - 1].name).toBe("delete-user");
   });
 
-  test("lists exactly the 14 Tier B collections plus users (15 steps total)", () => {
+  test("covers all 19 Tier B collections before deleting the user", () => {
     const { TIER_B_STEPS } = loadModule();
-    expect(TIER_B_STEPS).toHaveLength(15);
+    expect(TIER_B_STEPS).toHaveLength(20);
     expect(TIER_B_STEPS.map((s) => s.name)).toEqual([
+      "delete-export-requests",
+      "delete-import-sessions",
       "delete-expenses",
       "delete-incomes",
       "delete-budgets",
@@ -230,6 +219,9 @@ describe("PRV-001-T06 TIER_B_STEPS ordering contract", () => {
       "delete-sia-messages",
       "delete-sia-sessions",
       "delete-sia-requests",
+      "delete-notification-preferences",
+      "delete-sia-preferences",
+      "delete-ai-summary-preferences",
       "delete-user",
     ]);
     for (const step of TIER_B_STEPS) {
@@ -240,11 +232,6 @@ describe("PRV-001-T06 TIER_B_STEPS ordering contract", () => {
 
 describe("PRV-001-T06 orphaned mlfeedbacks are excluded by construction", () => {
   test("deleteMlFeedbackStep's filter can never match a null/missing userId document", async () => {
-    // ADR-0007's resolution of PRV-001-T01 gap 4.1: an equality filter on a
-    // real ObjectId string never matches a document where userId is null
-    // or absent -- there is no special-casing to test because there is
-    // none in the implementation; this test documents and locks in that
-    // the filter shape itself is what provides the guarantee.
     const { models, deleteMlFeedbackStep } = loadModule();
     await deleteMlFeedbackStep("user-1");
     const filter = models.MlFeedbackModel.deleteMany.mock.calls[0][0];

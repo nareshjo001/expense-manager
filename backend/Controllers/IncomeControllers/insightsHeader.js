@@ -62,7 +62,7 @@ const getInsightsHeader = async (req, res) => {
       balance,
     }
 
-    res.json({ success: true, data, message: "Insights header data fetched successfully" });
+    res.json({ success: true, periodStart: range.periodStart, data, message: "Insights header data fetched successfully" });
 
     // Implementation for fetching insights header data
   } catch (error) {

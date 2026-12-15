@@ -1,4 +1,3 @@
-// Phase C -- Expense Mutation Reliability, Recovery, and Idempotency.
 import React from "react";
 import { render, screen, fireEvent, act } from "@testing-library/react";
 import LandingPage from "./LandingPage";
@@ -6,12 +5,10 @@ import { useDeleteExpenseMutation } from "../../hooks/mutations/useDeleteExpense
 import { deleteSuccessToast, deleteErrorToast } from "../imports/Imports";
 import { clearAccessToken, getAccessToken, setAccessToken } from "../../api/sessionClient";
 
-// An explicit factory (not bare jest.mock(path) auto-mocking) so Jest never
 jest.mock("../../hooks/mutations/useDeleteExpenseMutation", () => ({
   useDeleteExpenseMutation: jest.fn(),
 }));
 
-// Fully hand-mocked (no jest.requireActual, no real Router) -- the real
 jest.mock(
   "react-router-dom",
   () => ({
@@ -23,8 +20,6 @@ jest.mock(
       </a>
     ),
     useLocation: () => ({ pathname: "/" }),
-    // LandingPage.js calls useNavigate() unconditionally (for the
-    // /recurring route's handleEditFromRecurring, REC-003-T05).
     useNavigate: () => jest.fn(),
   }),
   { virtual: true }
@@ -52,33 +47,17 @@ jest.mock("../imports/Imports", () => {
     deleteErrorToast: jest.fn(),
     Add: () => null,
     MerchantRules: () => null,
-    // The mocked react-router-dom Route above renders every route's element
-    // unconditionally, so each routed page with its own real query/mutation
-    // hooks is stubbed here, or it would mount with no QueryClientProvider.
+    // The mock router renders routes without matching the URL.
     RecurringPage: () => null,
     NotificationPreferences: () => null,
     DataExport: () => null,
     ReceiptInbox: () => null,
     ImportWizard: () => null,
-    // SIA-001-T06 -- SiaPreferences has its own real query/mutation hooks
-    // (useSiaPreferenceQuery et al.) that would mount with no
-    // QueryClientProvider in this suite if left unstubbed, and the mocked
-    // react-router-dom Route above renders every route's element
-    // unconditionally regardless of path.
     SiaPreferences: () => null,
     DataTransfer: () => null,
   };
 });
 
-// FE-003-T03 -- TrendChartPage/BarChartPage/PieChartPage/Insights are no
-// longer re-exported through '../imports/Imports' (they're lazy-loaded
-// directly in LandingPage.js so webpack can split them into separate
-// chunks), so the barrel mock above no longer stubs them. The mocked
-// react-router-dom above renders every <Route>'s element unconditionally
-// (it ignores `path`), so without these mocks the real, heavy chart/
-// insights components -- and their real network calls -- would mount on
-// every render of LandingPage in this suite, which is unrelated to what
-// these tests actually assert on.
 jest.mock("../charts/linechart/TrendChartPage", () => () => null);
 jest.mock("../charts/barchart/BarChartPage", () => () => null);
 jest.mock("../charts/piechart/PieChartPage", () => () => null);
@@ -104,14 +83,6 @@ function triggerDeleteAndCapture(mockMutate) {
   fireEvent.click(screen.getByText("trigger-delete"));
   fireEvent.click(screen.getByText("confirm-delete"));
 
-  // TEMP DIAGNOSTIC (remove once the CI-only failure below is understood):
-  // this suite is 100% reproducible on GitHub Actions (ubuntu-latest,
-  // Node 20) but has never once reproduced locally across three separate
-  // environments/Node versions, including an exact Node 20.18.1 match. If
-  // mutate genuinely wasn't called, dump every piece of state
-  // confirmDeleteHandler's early-return guard depends on, plus whether the
-  // confirmation modal even rendered, so the next real CI run tells us
-  // which branch is actually being taken.
   if (mockMutate.mock.calls.length === 0) {
     // eslint-disable-next-line no-console
     console.error("[DIAG] mutate was never called.", {
@@ -144,7 +115,6 @@ describe("LandingPage confirmDeleteHandler -- committed delete UX", () => {
       expect(container.querySelector(".settings-overlay")).toBeInTheDocument();
       expect(container.querySelector(".mobile-settings-panel")).toBeInTheDocument();
 
-      // Find the Charts accordion toggle
       const chartsToggle = container.querySelector(".mobile-menu-dropdown-toggle");
       expect(chartsToggle).toBeInTheDocument();
 
@@ -170,7 +140,6 @@ describe("LandingPage confirmDeleteHandler -- committed delete UX", () => {
     });
 
     expect(deleteSuccessToast).toHaveBeenCalledWith(false);
-    // Modal closed -- the stubbed DeleteAlert is no longer rendered.
     expect(screen.queryByTestId("delete-alert")).not.toBeInTheDocument();
   });
 
@@ -189,6 +158,14 @@ describe("LandingPage confirmDeleteHandler -- committed delete UX", () => {
     expect(screen.queryByTestId("delete-alert")).not.toBeInTheDocument();
   });
 
+  it("warns about an incomplete receipt unlink without offering to delete again", () => {
+    renderLandingPage();
+    const { callbacks } = triggerDeleteAndCapture(mockDeleteMutate);
+    act(() => { callbacks.onSuccess({ success: true, receiptUnlinkPending: true }); });
+    expect(deleteSuccessToast).toHaveBeenCalledWith(false, true);
+    expect(screen.queryByTestId("delete-alert")).not.toBeInTheDocument();
+  });
+
   it("a genuine primary failure (500) does NOT close the modal or toast success", () => {
     renderLandingPage();
     const { callbacks } = triggerDeleteAndCapture(mockDeleteMutate);
@@ -199,7 +176,6 @@ describe("LandingPage confirmDeleteHandler -- committed delete UX", () => {
 
     expect(deleteSuccessToast).not.toHaveBeenCalled();
     expect(deleteErrorToast).toHaveBeenCalledWith({ message: "Internal Server Error" });
-    // Modal stays open for the user to retry/cancel explicitly.
     expect(screen.getByTestId("delete-alert")).toBeInTheDocument();
   });
 
