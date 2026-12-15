@@ -1,10 +1,6 @@
-// EXP-002-T04 -- end-to-end wiring of the 4 new optional search filters
-// through getByCustom, at the same controller-unit-test level
-// tests/getByCustom.pagination.test.js already established (real
-// annotateRecurringState mocked out, a small in-memory ExpenseModel fake
-// applying the REAL filter shapes the query service produces).
 "use strict";
 
+const sift = require("sift").default;
 const SCHEMAS_PATH = "../config/Schemas";
 const RECURRING_STATE_PATH = "../Services/RecurringServices/recurringStateService";
 
@@ -29,19 +25,13 @@ function expenseDoc({ id, dateStr, name = "x", category = "Food", amount = 10, r
   };
 }
 
-// A slightly fuller in-memory Mongo-filter emulator than
-// getByCustom.pagination.test.js's own (that one only needed userId +
-// expenseDate + the cursor $or clause) -- this one also applies
-// expenseName's $regex, expenseCategory's exact match, expenseAmount's
-// range, and isRecurring's exact match, so the test exercises the REAL
-// combined filter object expenseSearchService.js produces end to end.
 function makeExpenseModel(allDocs) {
   return {
     find: jest.fn((filter) => {
       let results = allDocs.filter((d) => String(d.userId) === String(filter.userId));
 
       if (filter.expenseDate) {
-        results = results.filter((d) => d.expenseDate >= filter.expenseDate.$gte && d.expenseDate <= filter.expenseDate.$lte);
+        results = results.filter((d) => d.expenseDate >= filter.expenseDate.$gte && d.expenseDate < filter.expenseDate.$lt);
       }
       if (filter.expenseName) {
         const re = new RegExp(filter.expenseName.$regex, filter.expenseName.$options);
@@ -54,9 +44,7 @@ function makeExpenseModel(allDocs) {
         if (filter.expenseAmount.$gte !== undefined) results = results.filter((d) => d.expenseAmount >= filter.expenseAmount.$gte);
         if (filter.expenseAmount.$lte !== undefined) results = results.filter((d) => d.expenseAmount <= filter.expenseAmount.$lte);
       }
-      if (filter.isRecurring !== undefined) {
-        results = results.filter((d) => d.isRecurring === filter.isRecurring);
-      }
+      if (filter.$and) results = results.filter(sift({ $and: filter.$and }));
 
       const chain = {
         sort: () => {
@@ -76,6 +64,11 @@ function loadController(allDocs) {
   jest.doMock(SCHEMAS_PATH, () => ({
     UserModel: { findById: jest.fn(async () => ({ _id: USER_ID })) },
     ExpenseModel: makeExpenseModel(allDocs),
+  }));
+  jest.doMock("../models/RecurringExpense", () => ({
+    RecurringExpenseModel: {
+      distinct: async (_field, { userId }) => allDocs.filter((d) => d.userId === userId && d.isRecurring).map((d) => d._id),
+    },
   }));
   jest.doMock(RECURRING_STATE_PATH, () => ({
     annotateRecurringState: jest.fn(async (_userId, docs) => docs.map((d) => ({ ...d, isRecurring: d.isRecurring }))),
@@ -131,7 +124,6 @@ describe("EXP-002-T04 getByCustom -- the 4 new filters, end to end", () => {
 
   test("all four combined narrow with AND semantics, not OR", async () => {
     const { getByCustom } = loadController(DOCS);
-    // Only e4 is Food AND >= 50 AND non-recurring AND matches "grocery".
     const req = { userId: USER_ID, query: { ...BASE_QUERY, nameContains: "grocery", category: "food", minAmount: "50", isRecurring: "false" } };
     const res = buildRes();
     await getByCustom(req, res);

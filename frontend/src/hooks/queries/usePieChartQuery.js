@@ -1,44 +1,49 @@
-import { useQuery, keepPreviousData } from "@tanstack/react-query";
+import { useQuery } from "@tanstack/react-query";
 import { getPieCategoryData, getPieComparisonData } from "../../api/chartApi";
 import { queryKeys } from "../../query/queryKeys";
 
-// Resolves the active pie-chart filter mode into a stable cache key, query function, and enabled flag.
-const resolvePieChartMode = (show, viewBy) => {
+const periodFor = (viewBy, month) => viewBy === "thisyear" ? month.slice(0, 4) : month;
+
+const resolvePieChartMode = (show, viewBy, month) => {
   if (show === "distribution" || show === "count") {
     const type = show === "distribution" ? "total" : "count";
-    const year = viewBy === "thisyear" ? new Date().getFullYear() : undefined;
+    const calendarPeriod = periodFor(viewBy, month);
+    const year = viewBy === "thisyear" ? Number(calendarPeriod) : undefined;
 
     return {
-      filters: { mode: show, viewBy },
-      queryFn: ({ signal }) => getPieCategoryData(type, year, signal),
+      filters: { mode: show, viewBy, calendarPeriod },
+      queryFn: ({ signal }) => getPieCategoryData(type, year, signal, year ? undefined : month),
       enabled: true,
     };
   }
 
   if (show === "comparison") {
     return {
-      filters: { mode: "comparison" },
-      queryFn: ({ signal }) => getPieComparisonData(signal),
+      filters: { mode: "comparison", calendarPeriod: month },
+      queryFn: ({ signal }) => getPieComparisonData(signal, month),
       enabled: true,
     };
   }
 
-  // No complete filter selection yet — stays disabled so nothing fetches until the user finishes choosing.
   return { filters: { mode: "none" }, queryFn: () => null, enabled: false };
 };
 
-export const usePieChartQuery = (show, viewBy) => {
-  const { filters, queryFn, enabled } = resolvePieChartMode(show, viewBy);
+export const usePieChartQuery = (show, viewBy, month) => {
+  const { filters, queryFn, enabled } = resolvePieChartMode(show, viewBy, month);
 
-  // Keeps the previously loaded chart visible while a filter change refetches a NEW query key, instead of clearing to a loading state; isPlaceholderData (exposed via the spread below) lets the page show a subtle "still refreshing" indicator over it.
   const query = useQuery({
     queryKey: queryKeys.charts.pie(filters),
     queryFn,
     enabled,
-    placeholderData: keepPreviousData,
+    placeholderData: (data, previousQuery) => {
+      const previous = previousQuery?.queryKey.at(-1);
+      if (previous?.calendarPeriod && previous.calendarPeriod !== periodFor(previous.viewBy, month)) {
+        return undefined;
+      }
+      return data;
+    },
   });
 
-  // FE-001 -- callers need `enabled` to tell "no filter chosen yet" (query
-  // intentionally disabled) apart from an active loading/error/empty state.
-  return { ...query, enabled };
+  // Distinguish incomplete filters from a pending request.
+  return { ...query, enabled, calendarPeriod: filters.calendarPeriod };
 };

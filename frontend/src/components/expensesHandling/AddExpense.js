@@ -1,9 +1,10 @@
 import React, { useState, useEffect, useRef, Suspense, lazy } from 'react';
 import { useNavigate, useLocation } from 'react-router-dom';
-import { useExpenseSearchQuery } from '../../hooks/queries/useExpenseSearchQuery';
+import { useReceiptExpenseSearch } from '../../hooks/queries/useReceiptExpenseSearch';
+import { expenseCalendarDay } from '../../utils/expenseCalendarDay';
 import { linkReceipt } from '../../api/receiptsApi';
 import { receiptLinkSuccessToast } from '../alertsEffects/toastMessages';
-import { formatMoney } from '../../utils/money';
+import { formatMoney, normalizeExpenseAmount, rupeesToMinor } from '../../utils/money';
 import { HiOutlineExclamationCircle } from 'react-icons/hi2';
 import { HiOutlineArrowUpTray, HiOutlineCalendarDays, HiOutlineDocumentText, HiSparkles } from 'react-icons/hi2';
 import './AddExpense.css';
@@ -18,32 +19,14 @@ import { useAddExpenseMutation } from '../../hooks/mutations/useAddExpenseMutati
 import { useUpdateExpenseMutation } from '../../hooks/mutations/useUpdateExpenseMutation';
 import { useSaveMerchantRuleMutation } from '../../hooks/mutations/useSaveMerchantRuleMutation';
 import { getAccessToken } from '../../api/sessionClient';
-import SaveRuleAlert from '../alertsEffects/SaveRuleAlert';
 import { merchantRuleSaveSuccessToast, merchantRuleSaveErrorToast } from '../alertsEffects/toastMessages';
 
-// FE-003-T05 -- OCR bill-scanning (BillUpload) is loaded only when the user
-// actually opens it. It's a form the user opts into from a button click
-// (see the isBillUpload branch below), never rendered on the initial
-// Add Expense screen, so there's no reason to ship it in the main bundle
-// for every session that adds an expense manually. BillUpload's own CSS
-// import stays inside BillUpload.js -- unlike SiaPanel.css, nothing outside
-// BillUpload's own markup depends on it (the button that opens it,
-// .open-bill-upload-btn, is styled by this file's own AddExpense.css).
-// FE-003-T06 -- a standalone loader so it can also be called early, on
-// hover/focus of the "Upload" button below, giving the chunk a head start
-// before the click (webpack's import() cache makes the later, real load a
-// no-op if it already resolved).
 const loadBillUpload = () => import(/* webpackChunkName: "bill-upload" */ '../billScanner/BillUpload');
 const BillUpload = lazy(loadBillUpload);
 
-// AI-002 -- natural-language expense entry (NaturalLanguageQuickAdd) is
-// loaded the same way as BillUpload above: only when the user opts into
-// it from a button click (see the isQuickAdd branch below), with the
-// same early-hover/focus/touch prefetch head start.
 const loadNaturalLanguageQuickAdd = () => import(/* webpackChunkName: "sia" */ '../expensesHandling/NaturalLanguageQuickAdd');
 const NaturalLanguageQuickAdd = lazy(loadNaturalLanguageQuickAdd);
 
-// Category Normalization -- moved to module scope (react-hooks/exhaustive-
 const sanitizeText = (text = '') => {
     return text
         .trim()
@@ -56,23 +39,39 @@ const normalizeCategory = (category = '') => {
         .replace(/\b\w/g, c => c.toUpperCase());
 };
 
-// OCR-003 -- rounds a receipt field's OCR confidence (0-100) for display,
-// or returns null when there's nothing to show (no bill was uploaded, or
-// this particular field had nothing to look confidence up against).
 const formatFieldConfidence = (value) => (typeof value === 'number' ? Math.round(value) : null);
 
-// Expense creation/editing form with debounced ML category prediction and bill-scan/edit-load auto-fill.
-const AddExpense = ({ isEdit, setIsEdit }) => {
+async function linkAndRefreshReceipt(receiptId, expenseId) {
+    try {
+        const result = await linkReceipt(receiptId, expenseId);
+        if (!result?.success) throw new Error("Receipt link not confirmed");
+    } finally {
+        queryClient.invalidateQueries({ queryKey: queryKeys.receipts.detail(receiptId) });
+        queryClient.invalidateQueries({ queryKey: queryKeys.receipts.lists() });
+    }
+}
+
+const AddExpense = ({ isEdit, setIsEdit, onSuggestRule }) => {
     const [expenseName, setName] = useState('');
     const [expenseCategory, setCategory] = useState('');
     const [expenseAmount, setAmount] = useState('');
+    const savedAmount = normalizeExpenseAmount(expenseAmount);
     const [expenseDate, setDate] = useState('');
+    const originalDate = useRef(null);
     const [expenseDescription, setDescription] = useState('');
     const [isSpinnerLoading, setIsSpinnerLoading] = useState(false);
     const [isBillUpload, setIsBillUpload] = useState(false);
     const [billData, setBillData] = useState(null);
     const [isQuickAdd, setIsQuickAdd] = useState(false);
     const [dismissDuplicate, setDismissDuplicate] = useState(false);
+    const [savedLink, setSavedLink] = useState(null);
+    const linking = useRef(false);
+    const mounted = useRef(true);
+
+    useEffect(() => {
+        mounted.current = true;
+        return () => { mounted.current = false; };
+    }, []);
 
     const location = useLocation();
 
@@ -84,19 +83,13 @@ const AddExpense = ({ isEdit, setIsEdit }) => {
 
     const billAmount = typeof billData?.expenseAmount === 'number' ? billData.expenseAmount : (Number(billData?.expenseAmount) || null);
     const billName = (billData?.expenseName || '').trim().toLowerCase();
-    const billDateStr = billData?.expenseDate ? billData.expenseDate.split('T')[0] : '';
+    const billDateStr = expenseCalendarDay(billData?.expenseDate);
 
-    const targetDate = billDateStr ? new Date(billDateStr) : new Date();
-    const validTarget = !Number.isNaN(targetDate.getTime()) ? targetDate : new Date();
-    const searchStart = new Date(validTarget.getTime() - 30 * 24 * 60 * 60 * 1000).toISOString().split('T')[0];
-    const searchEnd = new Date(validTarget.getTime() + 14 * 24 * 60 * 60 * 1000).toISOString().split('T')[0];
-
-    const duplicateCheckQuery = useExpenseSearchQuery(
-        searchStart,
-        searchEnd,
-        { limit: 30 },
-        Boolean(billData && !dismissDuplicate)
-    );
+    const duplicateCheckQuery = useReceiptExpenseSearch(billDateStr, {
+        lookbackDays: 30,
+        limit: 30,
+        enabled: Boolean(billData && !dismissDuplicate),
+    });
     const recentExpenses = React.useMemo(() => duplicateCheckQuery.data?.data || [], [duplicateCheckQuery.data?.data]);
 
     const duplicateCandidate = React.useMemo(() => {
@@ -106,9 +99,9 @@ const AddExpense = ({ isEdit, setIsEdit }) => {
         return recentExpenses.find((exp) => {
             const expAmount = typeof exp.expenseAmount === 'number' ? exp.expenseAmount : (Number(exp.expenseAmount) || null);
             const expName = (exp.expenseName || '').trim().toLowerCase();
-            const expDateStr = exp.expenseDate ? exp.expenseDate.split('T')[0] : '';
+            const expDateStr = expenseCalendarDay(exp.expenseDate);
 
-            const amountMatch = billAmount !== null && expAmount !== null && Math.abs(expAmount - billAmount) < 0.01;
+            const amountMatch = billAmount !== null && expAmount !== null && rupeesToMinor(expAmount) === rupeesToMinor(billAmount);
             const nameMatch = Boolean(billName && expName && (billName === expName || billName.includes(expName) || expName.includes(billName)));
             const dateMatch = Boolean(billDateStr && expDateStr && billDateStr === expDateStr);
 
@@ -118,7 +111,7 @@ const AddExpense = ({ isEdit, setIsEdit }) => {
 
     const handleLinkReceiptToExisting = () => {
         if (billData?.receiptId && duplicateCandidate?._id) {
-            linkReceipt(billData.receiptId, duplicateCandidate._id)
+            linkAndRefreshReceipt(billData.receiptId, duplicateCandidate._id)
                 .then(() => {
                     receiptLinkSuccessToast();
                     navigate('/receipts');
@@ -132,23 +125,17 @@ const AddExpense = ({ isEdit, setIsEdit }) => {
     };
 
     const [mlLoading, setMlLoading] = useState(false);
-    const [mlConfidence, setMlConfidence] = useState(null);
-    const [mlPredictedCategory, setMlPredictedCategory] = useState('');
-    // ML-003-T04 -- true when the ML service itself declined to commit to
-    // this prediction (predict-category's `abstained` field, ML-003-T03).
-    // Distinguishes "the system chose this for you" (auto-filled, the
-    // existing behavior) from "this is only a guess, you choose" (shown
-    // as a suggestion the user must explicitly accept -- never silently
-    // written into the field).
-    const [mlAbstained, setMlAbstained] = useState(false);
+    // Keep the category and its source together.
+    const [prediction, setPrediction] = useState(null);
+    const mlConfidence = prediction ? prediction.confidence : null;
+    const mlPredictedCategory = prediction?.predictedCategory ?? '';
+    const mlAbstained = Boolean(prediction?.abstained);
+    const isSavedRule = prediction?.source === 'rule';
+    const ruleApplies = isSavedRule && normalizeCategory(expenseCategory) === normalizeCategory(mlPredictedCategory);
 
-    // CAT-001-T05 -- set once a just-submitted expense's category diverged from the ML prediction; drives the post-submit "save this as a rule?" prompt.
-    const [ruleSavePrompt, setRuleSavePrompt] = useState(null);
-
-    // Tracks a programmatically-set expenseName (edit load / bill scan) so ML prediction doesn't run or overwrite the loaded category until the user actually types.
+    // Programmatic names must not trigger a new prediction.
     const programmaticNameRef = useRef(null);
 
-    // Phase C -- Expense Mutation Reliability: stable add-expense idempotency
     const addAttemptIdRef = useRef(null);
     const getAddAttemptId = () => {
         if (!addAttemptIdRef.current) {
@@ -166,8 +153,9 @@ const AddExpense = ({ isEdit, setIsEdit }) => {
     const updateExpenseMutation = useUpdateExpenseMutation();
     const saveMerchantRuleMutation = useSaveMerchantRuleMutation();
 
-    // Debounced ML category prediction: skips programmatic name changes and short text, and cancels an in-flight prediction when superseded.
     useEffect(() => {
+        setPrediction(null);
+        setMlLoading(false);
         if (programmaticNameRef.current === expenseName) {
             return;
         }
@@ -181,13 +169,10 @@ const AddExpense = ({ isEdit, setIsEdit }) => {
 
         const debounceTimer = setTimeout(async () => {
             try {
-                setMlConfidence(null);
-                setMlAbstained(false);
                 setMlLoading(true);
 
                 const BASE_URL = process.env.REACT_APP_BACKEND_URL?.replace(/\/$/, "");
                 if (!BASE_URL) {
-                    // Reuses the existing silent-failure path below via the catch block.
                     throw new Error("Missing backend URL");
                 }
                 const token = getAccessToken();
@@ -204,7 +189,6 @@ const AddExpense = ({ isEdit, setIsEdit }) => {
                     }
                 );
 
-                // A 429 here stays silent (no toast per keystroke); only 401 routes through the auth flow.
                 if (response.status === 401) {
                     forceReauth();
                     return;
@@ -215,49 +199,24 @@ const AddExpense = ({ isEdit, setIsEdit }) => {
                 }
 
                 const data = await response.json();
-                console.log("ML Prediction:", data);
+                if (controller.signal.aborted) return;
 
                 if (data.predictedCategory) {
-                    // ML-003-T04 -- an abstained prediction (predict-category's
-                    // `abstained` field, ML-003-T03: confidence below the
-                    // model's own trust threshold) is never auto-filled, even
-                    // into an empty field. Auto-filling used to happen
-                    // unconditionally regardless of confidence -- exactly the
-                    // "forced category" problem ML-003's proposed outcome
-                    // calls out. It's still shown, just as an explicit
-                    // suggestion below the field (see the render) that the
-                    // user has to actively accept or overrule -- a confident
-                    // prediction keeps the original auto-fill-if-empty
-                    // behavior below.
                     if (!data.abstained) {
-                        // Bugfix -- never clobber a category the user has already
-                        // typed by the time this debounced prediction resolves.
-                        // This used to unconditionally blank the field the moment
-                        // the request started (`setCategory('')` above, now
-                        // removed) and then unconditionally overwrite it here,
-                        // regardless of anything the user typed into Category in
-                        // the meantime. Filling Name then immediately filling
-                        // Category (well within the 500ms debounce window) wiped
-                        // out the just-typed Category value once this timer
-                        // fired, leaving a required field empty with no visible
-                        // error -- silently blocking submit via the browser's own
-                        // native required-field validation. Only auto-fill when
-                        // the user hasn't already put something there.
+                        // A late prediction must respect a manual choice.
                         setCategory(prev => (prev.trim() === '' ? data.predictedCategory : prev));
                     }
-                    setMlConfidence(data.confidence);
-                    setMlPredictedCategory(data.predictedCategory);
-                    setMlAbstained(Boolean(data.abstained));
+                    const { predictedCategory, confidence, source, abstained } = data;
+                    setPrediction({ predictedCategory, confidence, source, abstained });
                 }
 
             } catch (err) {
-                // An aborted request was superseded by a newer one — not an error.
                 if (err.name === "AbortError") {
                     return;
                 }
                 console.log("ML Prediction Error:", err);
             } finally {
-                setMlLoading(false);
+                if (!controller.signal.aborted) setMlLoading(false);
             }
         }, 500);
 
@@ -267,13 +226,11 @@ const AddExpense = ({ isEdit, setIsEdit }) => {
         };
     }, [expenseName]);
 
-    // Fetch Edit Expense
     useEffect(() => {
         const fetchEditExpense = async () => {
             setIsSpinnerLoading(true);
 
             try {
-                // Routed through the query cache so a repeat edit-open within staleTime skips the network round-trip.
                 const data = await queryClient.fetchQuery({
                     queryKey: queryKeys.expenses.detail(isEdit.expense_id),
                     queryFn: ({ signal }) => getExpenseEditData(isEdit.expense_id, signal),
@@ -281,19 +238,18 @@ const AddExpense = ({ isEdit, setIsEdit }) => {
 
                 if (data.data) {
                     const exp = data.data;
-                    // Marks this name as programmatic so prediction doesn't overwrite the stored category being loaded.
                     programmaticNameRef.current = exp.expenseName || '';
                     setName(exp.expenseName || '');
-                    // Category Normalization -- a historical expense's stored
                     setCategory(exp.expenseCategory ? normalizeCategory(exp.expenseCategory) : '');
                     setAmount(exp.expenseAmount || '');
-                    setDate(exp.expenseDate?.split('T')[0] || '');
+                    const day = expenseCalendarDay(exp.expenseDate);
+                    originalDate.current = { id: isEdit.expense_id, day, value: exp.expenseDate };
+                    setDate(day);
                     setDescription(exp.expenseDescription || '');
                 } else {
                     console.error("Fetch failed:", data.message);
                 }
             } catch (err) {
-                // 401/429/409 are already surfaced by the shared axios interceptor — avoid a second error path.
                 const status = err.response?.status;
                 if (status !== 401 && status !== 429 && status !== 409) {
                     console.error("Fetch failed:", err.response?.data?.message || err.message);
@@ -307,75 +263,99 @@ const AddExpense = ({ isEdit, setIsEdit }) => {
         }
     }, [isEdit]);
 
-    // Phase C -- Expense Mutation Reliability: entering edit mode is a
     useEffect(() => {
         if (isEdit.enableEdit) {
             addAttemptIdRef.current = null;
         }
     }, [isEdit.enableEdit]);
 
-    // Handles form submission
+    // Keep optional rule details out of browser history.
+    const leaveSavedExpense = (rule, receiptDestination) => {
+        if (rule) onSuggestRule?.(rule);
+        if (receiptDestination) navigate(receiptDestination, { replace: true });
+        else navigate('/');
+    };
+
+    const finishReceiptLink = async ({ receiptId, expenseId, toastData, rule }) => {
+        if (linking.current) return;
+        const saved = { receiptId, expenseId, toastData, rule };
+        if (!expenseId) {
+            setSavedLink({ ...saved, error: "The expense ID was unavailable. Open Receipts to link it manually." });
+            return;
+        }
+
+        linking.current = true;
+        setSavedLink(saved);
+        try {
+            await linkAndRefreshReceipt(receiptId, expenseId);
+        } catch (error) {
+            const conflict = error?.response?.data?.errorCode === "ALREADY_LINKED_TO_ANOTHER_EXPENSE";
+            setSavedLink({
+                ...saved,
+                error: conflict
+                    ? "This receipt is already linked to another expense. Review it in Receipts."
+                    : "We couldn't confirm the receipt link. Retrying will not add another expense.",
+            });
+            return;
+        } finally {
+            linking.current = false;
+        }
+        if (mounted.current) {
+            expenseAddSuccessToast(toastData);
+            leaveSavedExpense(rule, '/');
+        }
+    };
+
     const handleSubmit = (e) => {
         e.preventDefault();
+        if (savedLink || linking.current || savedAmount === null) return;
         setIsSpinnerLoading(true);
 
-        // Hotfix -- `mlPredictedCategory && ...` short-circuits to the raw
         const wasMlCorrected = Boolean(mlPredictedCategory) && mlPredictedCategory !== normalizeCategory(expenseCategory);
 
+        const original = originalDate.current;
+        const keepDate = isEdit.enableEdit && original && original.id === isEdit.expense_id && original.day === expenseDate;
         const payload = {
             expenseName: sanitizeText(expenseName),
             expenseCategory: normalizeCategory(expenseCategory),
-            expenseAmount: +expenseAmount,
-            expenseDate,
+            expenseAmount: savedAmount,
+            expenseDate: keepDate ? original.value : expenseDate,
             expenseDescription: sanitizeText(expenseDescription),
             mlPredictedCategory,
             mlConfidence,
             wasMlCorrected,
-            // ML-003-T05 -- whether the prediction being submitted alongside
-            // was an abstained suggestion (ML-003-T04) rather than an
-            // auto-filled, committed one. `mlAbstained` reflects the
-            // original prediction and is NOT reset by accepting/typing over
-            // the suggestion, so this stays accurate even when the field
-            // was filled via "Use this" or by the user retyping the same
-            // category the suggestion offered.
             mlAbstained
         };
 
         const mutationCallbacks = {
             onSuccess: (data) => {
-                // Phase C -- Expense Mutation Reliability: a 2xx here always
                 setName('');
                 setCategory('');
                 setAmount('');
                 setDate('');
                 setDescription('');
-                // ML telemetry belongs to the expense just submitted — clear it so the next expense can't inherit a stale prediction.
-                setMlPredictedCategory('');
-                setMlConfidence(null);
-                setMlAbstained(false);
+                // Attribute feedback to the submitted expense.
+                setPrediction(null);
                 setIsEdit({ enableEdit: false, expense_id: '' });
-                // Committed success: this add attempt is done, whether it was
-                // a fresh create or a replay -- next submit is a new attempt.
                 addAttemptIdRef.current = null;
 
-                // CAT-001-T05 -- offer to remember this merchant's category only when the user actually overrode the ML prediction on THIS submit.
-                if (wasMlCorrected) {
-                    setRuleSavePrompt({ merchantName: payload.expenseName, category: payload.expenseCategory });
-                }
-
-                if (billData?.receiptId && data?.data?._id) {
-                    linkReceipt(billData.receiptId, data.data._id).catch(() => {});
-                }
-
-                navigate('/');
+                const rule = wasMlCorrected
+                    ? { merchantName: payload.expenseName, category: payload.expenseCategory }
+                    : null;
 
                 const toastData = data?.derivedData?.recoveryPending
                     ? { ...data, message: 'Expense saved. Budget and insights are still refreshing.' }
                     : data;
+                if (billData?.receiptId) {
+                    finishReceiptLink({ receiptId: billData.receiptId, expenseId: data?.data?._id, toastData, rule });
+                    return;
+                }
+
+                leaveSavedExpense(rule);
                 expenseAddSuccessToast(toastData);
             },
             onError: (error) => {
-                // 401/429/409 are already surfaced by the shared axios interceptor — avoid toasting a second time.
+                // The shared interceptor already handles 401, 429 and 409.
                 const status = error.response?.status;
                 if (status === 401 || status === 429 || status === 409) {
                     return;
@@ -398,35 +378,6 @@ const AddExpense = ({ isEdit, setIsEdit }) => {
         }
     };
 
-    // CAT-001-T05 -- persists the corrected category as a durable merchant rule; dismisses the prompt either way.
-    const confirmSaveRuleHandler = () => {
-        if (!ruleSavePrompt) return;
-
-        saveMerchantRuleMutation.mutate(
-            { merchantName: ruleSavePrompt.merchantName, category: ruleSavePrompt.category },
-            {
-                onSuccess: () => {
-                    merchantRuleSaveSuccessToast();
-                    setRuleSavePrompt(null);
-                },
-                onError: (error) => {
-                    merchantRuleSaveErrorToast(error.response?.data);
-                    setRuleSavePrompt(null);
-                },
-            }
-        );
-    };
-
-    const cancelSaveRuleHandler = () => setRuleSavePrompt(null);
-
-    // ML-003-T06 -- a shortcut for the merchants that need it most: ones the
-    // model is chronically unconfident about (abstained suggestions). Without
-    // this, saving a rule for such a merchant means accepting/typing the
-    // category, submitting the whole expense, and waiting for the separate
-    // post-submit CAT-001-T05 prompt to even offer it. This does both steps
-    // (fill the field, save the rule) from the suggestion banner itself,
-    // reusing the exact same mutation and toasts confirmSaveRuleHandler
-    // above already uses -- a faster path to the same outcome, not a new one.
     const useSuggestionAndSaveRuleHandler = () => {
         if (!mlPredictedCategory) return;
         setCategory(mlPredictedCategory);
@@ -445,15 +396,43 @@ const AddExpense = ({ isEdit, setIsEdit }) => {
 
     useEffect(() => {
         if (billData) {
-            // Marks this name as programmatic so prediction doesn't overwrite the category parsed from the receipt.
             programmaticNameRef.current = billData.expenseName || '';
             setName(billData.expenseName || '');
             setCategory(billData.expenseCategory || '');
             setAmount(billData.expenseAmount || '');
-            setDate(billData.expenseDate ? billData.expenseDate.split('T')[0] : '');
+            setDate(expenseCalendarDay(billData.expenseDate));
             setDescription(billData.expenseDescription || '');
         }
     }, [billData]);
+
+    if (savedLink) {
+        return (
+            <div className="add-expense-wrapper add-expense-page">
+                <div className="add-expense-page-inner">
+                    <section className="add-expense" aria-label="Receipt link">
+                        {savedLink.error ? (
+                            <>
+                                <div role="alert">
+                                    <h2 className="add-expense-page-title">Expense saved</h2>
+                                    <p className="add-expense-page-subtitle">{savedLink.error}</p>
+                                </div>
+                                {savedLink.expenseId && (
+                                    <button type="button" className="submit-btn" onClick={() => finishReceiptLink(savedLink)}>
+                                        Retry link
+                                    </button>
+                                )}
+                                <button type="button" className="add-expense-action-btn" onClick={() => leaveSavedExpense(savedLink.rule, '/receipts')}>
+                                    Open receipts
+                                </button>
+                            </>
+                        ) : (
+                            <p role="status">Expense saved. Linking receipt…</p>
+                        )}
+                    </section>
+                </div>
+            </div>
+        );
+    }
 
     if(isBillUpload) {
         return (
@@ -546,7 +525,7 @@ const AddExpense = ({ isEdit, setIsEdit }) => {
                                 <strong>Possible Duplicate Expense Detected</strong>
                             </div>
                             <p className="duplicate-detected-text">
-                                You already recorded an expense matching this receipt: <strong>{duplicateCandidate.expenseName}</strong> ({formatMoney(duplicateCandidate.expenseAmount)} on {duplicateCandidate.expenseDate?.split('T')[0]}).
+                                You already recorded an expense matching this receipt: <strong>{duplicateCandidate.expenseName}</strong> ({formatMoney(duplicateCandidate.expenseAmount)} on {expenseCalendarDay(duplicateCandidate.expenseDate)}).
                             </p>
                             <div className="duplicate-detected-actions">
                                 {billData?.receiptId && (
@@ -609,21 +588,15 @@ const AddExpense = ({ isEdit, setIsEdit }) => {
                         </label>
                         <span className="add-expense-required" aria-hidden="true">*</span>
 
-                        {
-                            // ML-003-T04 -- the confidence badge only appears for
-                            // a COMMITTED prediction (the one already sitting in
-                            // the field, auto-filled). An abstained prediction
-                            // has its own, separate suggestion banner below --
-                            // showing both here would say "ML confidence: 62%"
-                            // right next to a field the model explicitly
-                            // declined to fill, which reads as a contradiction.
-                            mlConfidence != null && !mlAbstained && (
-                                <span className="ml-confidence" aria-label={`ML confidence score: ${mlConfidence}%`}>
-                                    <span>ML confidence</span>
-                                    <strong>· {mlConfidence}%</strong>
-                                </span>
-                            )
-                        }
+                        {ruleApplies && (
+                            <span className="ml-confidence" role="status">Saved rule</span>
+                        )}
+                        {!isSavedRule && mlConfidence != null && !mlAbstained && (
+                            <span className="ml-confidence" aria-label={`ML confidence score: ${mlConfidence}%`}>
+                                <span>ML confidence</span>
+                                <strong>· {mlConfidence}%</strong>
+                            </span>
+                        )}
                     </div>
                     <input
                         type="text"
@@ -644,12 +617,6 @@ const AddExpense = ({ isEdit, setIsEdit }) => {
                         )
                     }
                     {
-                        // ML-003-T04 -- an abstained prediction is a suggestion,
-                        // not a done choice: shown, but never written into the
-                        // field on its own. Disappears the moment the field is
-                        // non-empty, whether from clicking "Use this" or the
-                        // user typing their own category -- either way the
-                        // required choice has now been made.
                         mlAbstained && mlPredictedCategory && expenseCategory.trim() === '' && (
                             <div className="ml-suggestion" role="status">
                                 <span>
@@ -664,10 +631,7 @@ const AddExpense = ({ isEdit, setIsEdit }) => {
                                     >
                                         Use this
                                     </button>
-                                    {/* ML-003-T06 -- shortcut for chronically-unconfident
-                                        merchants: fills the field AND saves the rule in
-                                        one click, instead of waiting for the post-submit
-                                        prompt to offer it. */}
+                                    {/* Apply the suggestion and remember it for this merchant. */}
                                     <button
                                         type="button"
                                         className="ml-suggestion-accept-btn ml-suggestion-save-rule-btn"
@@ -707,11 +671,16 @@ const AddExpense = ({ isEdit, setIsEdit }) => {
                             id="number"
                             onChange={(e) => {setAmount(e.target.value)}}
                             placeholder="Enter amount"
-                            min={0}
+                            min={0.005}
                             step="any"
+                            aria-describedby="expense-amount-hint"
                             required
                         />
                     </div>
+                    <small id="expense-amount-hint" aria-live="polite">
+                        {expenseAmount !== '' && savedAmount === null && 'Enter an amount that rounds to at least ₹0.01 and fits in whole paise.'}
+                        {savedAmount !== null && savedAmount !== Number(expenseAmount) && `Will save as ${formatMoney(savedAmount)}`}
+                    </small>
                 </div>
 
                 <div className="field">
@@ -762,16 +731,6 @@ const AddExpense = ({ isEdit, setIsEdit }) => {
             </form>
             </div>
         </div>
-
-        {ruleSavePrompt && (
-            <SaveRuleAlert
-                merchantName={ruleSavePrompt.merchantName}
-                category={ruleSavePrompt.category}
-                isSaving={saveMerchantRuleMutation.isPending}
-                onConfirm={confirmSaveRuleHandler}
-                onCancel={cancelSaveRuleHandler}
-            />
-        )}
     </>
     )
 }

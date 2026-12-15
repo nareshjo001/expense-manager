@@ -44,6 +44,24 @@ afterEach(() => {
 });
 
 describe("ExpenseItem -- recurring toggle label reflects authoritative isRecurring", () => {
+  it("labels automatic entries without offering either recurring action on desktop or mobile", () => {
+    const mutate = setupMutation();
+    render(
+      <ExpenseItem
+        expense={{ ...baseExpense, isRecurring: true, isRecurringOccurrence: true }}
+        onDelete={jest.fn()}
+        setIsEdit={jest.fn()}
+        isMobileMenuOpen
+        onToggleMobileMenu={jest.fn()}
+      />
+    );
+    expect(screen.getByText("Recurring payment")).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: /recurring/i })).not.toBeInTheDocument();
+    expect(screen.getByText("Edit")).toBeInTheDocument();
+    expect(screen.getByText("Delete")).toBeInTheDocument();
+    expect(mutate).not.toHaveBeenCalled();
+  });
+
   it('shows "Mark recurring" when expense.isRecurring is false', () => {
     setupMutation();
     render(<ExpenseItem expense={baseExpense} onDelete={jest.fn()} setIsEdit={jest.fn()} />);

@@ -7,12 +7,12 @@ export const getBudgets = async (signal) => {
   return data;
 };
 
-export const setBudget = async (budget) => {
-  const { data } = await api.post("/api/setbudget", { budget });
+export const setBudget = async (payload) => {
+  const { data } = await api.post("/api/setbudget", payload);
   return data;
 };
 
-export const updateBudget = async (budget) => {
-  const { data } = await api.put("/api/update-budget", { budget });
+export const updateBudget = async (payload) => {
+  const { data } = await api.put("/api/update-budget", payload);
   return data;
 };

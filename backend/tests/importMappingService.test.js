@@ -1,6 +1,3 @@
-// IMP-001-T03 -- Services/ImportServices/importMappingService.js.
-// Pure functions, no mocking needed -- exercises suggestColumnMapping's
-// alias matching and mapAndValidateRow's per-field validation directly.
 "use strict";
 
 const { suggestColumnMapping, mapAndValidateRow } = require("../Services/ImportServices/importMappingService");
@@ -41,6 +38,11 @@ describe("suggestColumnMapping", () => {
 describe("mapAndValidateRow", () => {
   const headerRow = ["Date", "Amount", "Merchant", "Category"];
   const columnMapping = { date: "Date", amount: "Amount", merchant: "Merchant", category: "Category" };
+
+  test.each([["1.005", 1.01], ["-1.005", -1.01]])("rounds signed CSV amount %s at preview", (raw, expected) => {
+    const rawRow = ["2026-01-15", raw, "Fresh Mart", "Groceries"];
+    expect(mapAndValidateRow({ headerRow, rawRow, columnMapping }).mapped.expenseAmount).toBe(expected);
+  });
 
   test("valid full row maps cleanly with no validation errors", () => {
     const rawRow = ["2026-01-15", "42.50", "Fresh Mart", "Groceries"];

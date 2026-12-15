@@ -1,21 +1,17 @@
+const { dayOrdinal } = require("../../utils/appCalendar");
 const toSafeNumber = (value, fallback = 0) => {
   const num = Number(value);
   return Number.isFinite(num) ? num : fallback;
 };
  
-// DAT-001-T03 -- shared with every other money-rounding call site via
-// backend/utils/money.js, instead of an independently redefined helper.
 const { roundMoney: round2 } = require("../../utils/money");
  
-const MS_PER_DAY = 1000 * 60 * 60 * 24;
-
 const parseDate = (value) => {
   const date = new Date(value);
   
   return Number.isNaN(date.getTime()) ? null : date;
 };
 
-// Calculates basic statistics for the current month's expenses, including total spent, transaction count, largest and smallest expenses
 const calculateBasicStats = (currentMonthExpenses) => {
   const list = Array.isArray(currentMonthExpenses) ? currentMonthExpenses : [];
 
@@ -29,7 +25,6 @@ const calculateBasicStats = (currentMonthExpenses) => {
     totalSpent += amount;
  
     if (amount < 0) {
-      // A refund isn't an "expense" — don't let it win largest/smallest.
       totalRefunds += Math.abs(amount);
       continue;
     }
@@ -51,7 +46,6 @@ const calculateBasicStats = (currentMonthExpenses) => {
   };
 };
 
-// Calculates time-based statistics for the current month's expenses, including tracking days, tracking weeks, daily average, and weekly average
 const calculateTimeStatistics = (currentMonthExpenses = [], totalSpent = 0, options = {}) => {
   const list = Array.isArray(currentMonthExpenses) ? currentMonthExpenses : [];
   const asOfDate = options.asOfDate instanceof Date ? options.asOfDate : new Date();
@@ -84,15 +78,7 @@ const calculateTimeStatistics = (currentMonthExpenses = [], totalSpent = 0, opti
       ? options.periodStart
       : new Date(Math.min(...validDates.map((d) => d.getTime())));
 
-  const start = new Date(periodStart);
-  start.setHours(0, 0, 0, 0);
-
-  const end = new Date(asOfDate);
-  end.setHours(0, 0, 0, 0);
-
-  // The observed window, in whole days, inclusive of both endpoints.
-  const observedDays = Math.floor((end - start) / MS_PER_DAY) + 1;
-  const trackingDays = Math.max(1, observedDays);
+  const trackingDays = Math.max(1, dayOrdinal(asOfDate) - dayOrdinal(periodStart) + 1);
 
   const trackingWeeks = Math.max(1, trackingDays / 7);
 
@@ -105,14 +91,14 @@ const calculateTimeStatistics = (currentMonthExpenses = [], totalSpent = 0, opti
   };
 };
 
-// Coefficient of variation of WEEKLY spend totals -- see spendingRules.js header for why weekly (not daily) buckets, and the known limitation around large recurring expenses.
+// Measure variation across weekly totals.
 const calculateSpendingStability = (expenses = [], options = {}) => {
   const list = Array.isArray(expenses) ? expenses : [];
   const asOfDate = options.asOfDate instanceof Date ? options.asOfDate : new Date();
  
   const validEntries = list
     .map((e) => ({ date: parseDate(e?.expenseDate), amount: toSafeNumber(e?.expenseAmount) }))
-    .filter((e) => e.date && e.amount > 0); // refunds excluded from volatility calc
+    .filter((e) => e.date && e.amount > 0);
  
   if (!validEntries.length) {
     return { 
@@ -127,7 +113,8 @@ const calculateSpendingStability = (expenses = [], options = {}) => {
       ? options.periodStart
       : new Date(Math.min(...validEntries.map((e) => e.date.getTime())));
  
-  const trackingDays = Math.max(1, Math.ceil((asOfDate - periodStart) / MS_PER_DAY) + 1);
+  const firstDay = dayOrdinal(periodStart);
+  const trackingDays = Math.max(1, dayOrdinal(asOfDate) - firstDay + 1);
  
   if (trackingDays < 14) {
     return { 
@@ -141,7 +128,7 @@ const calculateSpendingStability = (expenses = [], options = {}) => {
   const weeklyTotals = new Array(weekCount).fill(0);
  
   validEntries.forEach(({ date, amount }) => {
-    const dayOffset = Math.floor((date - periodStart) / MS_PER_DAY);
+    const dayOffset = dayOrdinal(date) - firstDay;
     const weekIndex = Math.min(weekCount - 1, Math.max(0, Math.floor(dayOffset / 7)));
     weeklyTotals[weekIndex] += amount;
   });
@@ -166,7 +153,6 @@ const calculateSpendingStability = (expenses = [], options = {}) => {
   };
 };
 
-// Analyzes the current month's expenses and returns a comprehensive report including basic statistics and time-based statistics
 const analyze = (currentMonthExpenses = [], options = {}) => {
   const list = Array.isArray(currentMonthExpenses) ? currentMonthExpenses : [];
  

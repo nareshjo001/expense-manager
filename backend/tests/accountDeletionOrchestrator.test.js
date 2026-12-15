@@ -1,10 +1,3 @@
-// PRV-001-T04 -- resumable deletion orchestration engine.
-//
-// Under test: the eligibility query, the ordered/idempotent step runner,
-// and its lease-loss/partial-failure handling -- NOT any real Tier A/Tier B
-// step logic, which is T05/T06's job and does not exist yet. Steps here are
-// fakes that record their own invocation, exactly so this suite is testing
-// orchestration control flow rather than the (not yet built) real steps.
 "use strict";
 
 const SCHEMAS_PATH = "../config/Schemas";
@@ -16,10 +9,16 @@ const makeUsersQuery = (users) => ({
 
 function loadOrchestrator(users) {
   jest.resetModules();
-  const find = jest.fn(() => makeUsersQuery(users));
-  jest.doMock(SCHEMAS_PATH, () => ({ UserModel: { find } }));
+  const candidates = users.map((user) => ({
+    deletionRequestedAt: new Date("2020-01-01"),
+    deletionScheduledPurgeAt: new Date("2020-01-15"),
+    ...user,
+  }));
+  const find = jest.fn(() => makeUsersQuery(candidates));
+  const findOneAndUpdate = jest.fn(async ({ _id }) => ({ _id }));
+  jest.doMock(SCHEMAS_PATH, () => ({ UserModel: { find, findOneAndUpdate } }));
   const orchestrator = require("../Services/PrivacyServices/accountDeletionOrchestrator");
-  return { ...orchestrator, find };
+  return { ...orchestrator, find, findOneAndUpdate };
 }
 
 const heldLease = { isHeld: () => true };
@@ -134,9 +133,6 @@ describe("PRV-001-T04 purgeUser", () => {
 
     expect(first.ok).toBe(true);
     expect(second.ok).toBe(true);
-    // The step itself tolerated being called twice without error -- that is
-    // what "idempotent" means for this contract; the orchestrator's job is
-    // only to allow the re-run, not to prevent it.
     expect(duplicateCalls).toBe(1);
   });
 });
@@ -154,6 +150,17 @@ describe("PRV-001-T04 runAccountDeletionPurge", () => {
     expect(results.every((r) => r.ok)).toBe(true);
     expect(results.map((r) => r.userId)).toEqual(["user-1", "user-2"]);
     expect(log).toEqual(["only-step", "only-step"]);
+  });
+
+  test("a failed claim never runs steps for that account and the batch continues", async () => {
+    const { runAccountDeletionPurge, findOneAndUpdate } = loadOrchestrator([{ _id: "u1" }, { _id: "u2" }]);
+    findOneAndUpdate.mockRejectedValueOnce(new Error("claim failed"));
+    const step = recordingStep("only-step", []);
+    const results = await runAccountDeletionPurge({ steps: [step], lease: heldLease });
+    expect(results[0]).toMatchObject({ userId: "u1", ok: false, failedStep: "claim-deletion", completed: [] });
+    expect(results[1]).toMatchObject({ userId: "u2", ok: true });
+    expect(step.run).toHaveBeenCalledTimes(1);
+    expect(step.run).toHaveBeenCalledWith("u2");
   });
 
   test("one user's step failure does not stop the batch from reaching the next user", async () => {

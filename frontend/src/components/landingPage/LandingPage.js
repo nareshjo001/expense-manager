@@ -20,6 +20,7 @@ import './LandingPage.css';
 import appLogoPink from '../../icons/Logo Pink.png';
 import appLogoDark from '../../icons/Logo Dark.png';
 
+import SaveRuleAlert from '../alertsEffects/SaveRuleAlert';
 import { signUpSuccessToast } from '../alertsEffects/toastMessages';
 import { FaWallet, FaPlusCircle, FaChartBar, FaChartPie, FaSearchDollar, FaSignOutAlt, FaMoon, FaSun, FaTags, FaSyncAlt, FaBell, FaReceipt, FaRobot, FaAngleDoubleLeft, FaAngleDoubleRight, FaExchangeAlt, FaCog, FaChevronRight, FaTimes } from "react-icons/fa";
 import { useDeleteExpenseMutation } from '../../hooks/mutations/useDeleteExpenseMutation';
@@ -27,26 +28,6 @@ import { queryClient } from '../../query/queryClient';
 import { getAccessToken, logoutSession } from '../../api/sessionClient';
 import BudgetsPage from '../expensesHandling/budget/BudgetsPage';
 
-// FE-003-T03 -- lazy-loaded route-level pages.
-//
-// These four are the heaviest thing this app ships (recharts + its d3
-// sub-dependencies for the three chart pages, the AI-insights machinery for
-// Insights) and, before this, all four downloaded as part of the MAIN bundle
-// on every login even for a session that never opens a chart. Importing them
-// directly here -- not through '../imports/Imports' -- is required: a lazy()
-// call needs its own dynamic import() so webpack can split it into a
-// separate chunk; going through the barrel would just re-bundle it with
-// everything else the barrel re-exports. (The barrel's own imports of these
-// four are removed in the same change -- see Imports.js -- otherwise App.js's
-// eager import of the barrel would still pull them into main.)
-//
-// FE-003-T06 -- each loader is its own named function (not inlined into
-// lazy()) so the exact same function can be called early, on hover/focus of
-// the link that leads to it (see prefetch* below): webpack's import() cache
-// is keyed on the module, so calling the loader again once React actually
-// renders the route is a no-op cache hit instead of a second network
-// request -- the chunk is already downloading (or done) by the time it's
-// needed, without changing what gets rendered or when.
 const loadTrendChartPage = () => import(/* webpackChunkName: "charts" */ '../charts/linechart/TrendChartPage');
 const loadBarChartPage = () => import(/* webpackChunkName: "charts" */ '../charts/barchart/BarChartPage');
 const loadPieChartPage = () => import(/* webpackChunkName: "charts" */ '../charts/piechart/PieChartPage');
@@ -56,29 +37,24 @@ const BarChartPage = lazy(loadBarChartPage);
 const PieChartPage = lazy(loadPieChartPage);
 const Insights = lazy(loadInsights);
 
-// Fires all three chart loaders at once -- cheap (webpack dedupes/caches),
-// and simpler than tracking which single chart link was hovered.
 const prefetchCharts = () => {
     loadTrendChartPage();
     loadBarChartPage();
     loadPieChartPage();
 };
 
-// Main authenticated app shell: header/nav, mobile menus, routed pages, and expense-delete confirmation flow.
 const LandingPage = ({ setIsSpinnerLoad, setIsLogout, setIsLoggedIn }) => {
     const { theme, toggleTheme } = useContext(ThemeContext);
 
     const deleteExpenseMutation = useDeleteExpenseMutation();
 
     const [confirmDeleteId, setConfirmDeleteId] = useState(null);
+    const [rulePrompt, setRulePrompt] = useState(null);
 
     const [showMobileDropdown, setShowMobileDropdown] = useState(false);
     const [isSettingsOpen, setIsSettingsOpen] = useState(false);
     const [isMobile, setIsMobile] = useState(window.innerWidth <= 600);
 
-    // UI-REDESIGN desktop-header-sidebar -- desktop-only sidebar collapse
-    // state. Purely local/visual: does not affect routing, mobile layout,
-    // or any other existing behavior.
     const [isSidebarCollapsed, setIsSidebarCollapsed] = useState(false);
     const [chartsFlyoutCoords, setChartsFlyoutCoords] = useState(null);
     const chartsDropdownRef = useRef(null);
@@ -93,7 +69,6 @@ const LandingPage = ({ setIsSpinnerLoad, setIsLogout, setIsLoggedIn }) => {
         }
     };
 
-    // Shared with AddExpense so it can load and edit a specific expense.
     const [isEdit, setIsEdit] = useState({
         enableEdit: false,
         expense_id: ''
@@ -102,13 +77,8 @@ const LandingPage = ({ setIsSpinnerLoad, setIsLogout, setIsLoggedIn }) => {
     const location = useLocation();
     const navigate = useNavigate();
 
-    // UI-REDESIGN desktop-header-sidebar -- active-destination highlighting
-    // for the new sidebar, based on the real current route. The desktop nav
-    // previously had no active-state concept at all (only the mobile bottom
-    // nav did, via its own inline location.pathname checks below).
     const isRouteActive = (path) => location.pathname === path;
-    // "Charts" has no single route of its own (it fans out to /chart/line,
-    // /chart/bar, /chart/pie), so its active state covers any chart route.
+    // Several routes share the Charts navigation item.
     const isChartsActive = location.pathname.startsWith('/chart');
     const [isChartsMenuOpen, setIsChartsMenuOpen] = useState(isChartsActive);
 
@@ -118,18 +88,11 @@ const LandingPage = ({ setIsSpinnerLoad, setIsLogout, setIsLoggedIn }) => {
         }
     }, [isChartsActive]);
 
-    // REC-003-T05 -- the upcoming-recurring view's "Edit" action opens the
-    // underlying historical expense (see UpcomingRecurring.js's own header
-    // comment on why that is a real, but different, action from editing the
-    // recurring definition itself). Same enableEdit/navigate pattern
-    // ExpenseItem.js already uses for the identical action from the
-    // expenses list.
     const handleEditFromRecurring = (expenseId) => {
         setIsEdit({ enableEdit: true, expense_id: expenseId });
         navigate('/add');
     };
 
-    // Clears edit mode whenever the user navigates away from the Add Expense page.
     useEffect(() => {
     if (location.pathname !== '/add') {
         setIsEdit({ enableEdit: false, expense_id: '' });
@@ -158,7 +121,6 @@ const LandingPage = ({ setIsSpinnerLoad, setIsLogout, setIsLoggedIn }) => {
         setConfirmDeleteId(id);
     };
 
-    // Deletes the confirmed expense; the mutation's own invalidation refreshes the expense list and budget totals.
     const confirmDeleteHandler = () => {
         const token = getAccessToken();
         if (!token) return;
@@ -166,13 +128,17 @@ const LandingPage = ({ setIsSpinnerLoad, setIsLogout, setIsLoggedIn }) => {
         setIsSpinnerLoad(true);
 
         deleteExpenseMutation.mutate(confirmDeleteId, {
-            // Phase C -- Expense Mutation Reliability: a 2xx here always means
             onSuccess: (data) => {
-                deleteSuccessToast(Boolean(data?.derivedData?.recoveryPending));
+                const refreshing = Boolean(data?.derivedData?.recoveryPending);
+                if (data?.receiptUnlinkPending) {
+                    deleteSuccessToast(refreshing, true);
+                } else {
+                    deleteSuccessToast(refreshing);
+                }
                 setConfirmDeleteId(null);
             },
             onError: (error) => {
-                // 401/429/409 are already surfaced by the shared axios interceptor — avoid toasting a second time.
+                // The shared interceptor already handles 401, 429 and 409.
                 const status = error.response?.status;
                 if (status === 401 || status === 429 || status === 409) {
                     return;
@@ -192,7 +158,6 @@ const LandingPage = ({ setIsSpinnerLoad, setIsLogout, setIsLoggedIn }) => {
         setConfirmDeleteId(null);
     };
 
-    // Chart dropdown links, shared by the desktop nav and mobile dropdown.
     const renderDropdownLinks = () => (
         <>
             <Link
@@ -235,7 +200,6 @@ const LandingPage = ({ setIsSpinnerLoad, setIsLogout, setIsLoggedIn }) => {
 
     const handleLogout = async () => {
         await logoutSession();
-        // Clears cached server state so the next login on this tab never sees the previous user's data.
         queryClient.clear();
         const data = {
             "message": "Logged out successfully"
@@ -518,10 +482,7 @@ const LandingPage = ({ setIsSpinnerLoad, setIsLogout, setIsLoggedIn }) => {
 
                     <div className={`app-shell ${isSidebarCollapsed ? 'sidebar-collapsed' : ''}`}>
 
-                        {/* UI-REDESIGN desktop-header-sidebar -- desktop-only sidebar.
-                            Hidden via CSS at <=600px, exactly like the row it replaces
-                            (.desktop-header) was; mobile keeps its own separate header/
-                            bottom-nav/settings-drawer below, untouched. */}
+                        {/* Desktop sidebar */}
                         <aside className="app-sidebar" aria-label="Primary" onScroll={updateChartsCoords}>
                             <div className="sidebar-brand-row">
                                 <div className="sidebar-brand">
@@ -692,14 +653,7 @@ const LandingPage = ({ setIsSpinnerLoad, setIsLogout, setIsLoggedIn }) => {
 
                         <div className="app-content-column">
 
-                            {/* UI-REDESIGN desktop-header-sidebar -- compact desktop top
-                                header. Only a theme toggle (existing toggleTheme) and a
-                                notification-preferences link are wired here: the reference
-                                also shows an "Ask SIA" action and a profile control, but
-                                neither has a supported existing app behavior to attach to
-                                (see spec/ui-redesign/desktop-header-sidebar.md, findings
-                                3-4), so both are omitted rather than faked. Hidden via CSS
-                                at <=600px alongside .app-sidebar. */}
+                            {/* Desktop header */}
                             <div className="app-topbar">
                                 <div className="desktop-typewriter">
                                     <p>Track your expenses easily!</p>
@@ -767,15 +721,12 @@ const LandingPage = ({ setIsSpinnerLoad, setIsLogout, setIsLoggedIn }) => {
                             </header>
 
                             <main className="app-main">
-                                {/* FE-003-T03/T06 -- only the four lazy routes above can actually
-                                    suspend; the other routes render synchronously as before and
-                                    never show this fallback. role="status"/aria-live so a screen
-                                    reader announces the wait instead of going silent. */}
+                                {/* Only lazy routes can suspend here. */}
                                 <Suspense fallback={<div className="route-loading" role="status" aria-live="polite">Loading…</div>}>
                                     <Routes>
                                         <Route path="/" element={<ExpensesPage onDelete={onDelete} setIsEdit={setIsEdit} />} />
                                         <Route path="/budgets" element={<BudgetsPage />} />
-                                        <Route path="/add" element={<Add isEdit={isEdit} setIsEdit={setIsEdit} />} />
+                                        <Route path="/add" element={<Add isEdit={isEdit} setIsEdit={setIsEdit} onSuggestRule={setRulePrompt} />} />
                                         <Route path="/chart/line" element={<TrendChartPage />} />
                                         <Route path="/chart/bar" element={<BarChartPage />} />
                                         <Route path="/chart/pie" element={<PieChartPage />} />
@@ -848,6 +799,14 @@ const LandingPage = ({ setIsSpinnerLoad, setIsLogout, setIsLoggedIn }) => {
                         </>
                     )}
             </div>
+
+            {rulePrompt && (
+                <SaveRuleAlert
+                    merchantName={rulePrompt.merchantName}
+                    category={rulePrompt.category}
+                    onClose={() => setRulePrompt(null)}
+                />
+            )}
 
             {confirmDeleteId && (
                 <DeleteAlert

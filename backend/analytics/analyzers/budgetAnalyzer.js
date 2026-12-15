@@ -1,12 +1,11 @@
+const { monthOrdinal, calendarParts } = require("../../utils/appCalendar");
 const toSafeNumber = (value, fallback = 0) => {
   const num = Number(value);
   return Number.isFinite(num) ? num : fallback;
 };
 
-// DAT-001-T03 -- shared with every other money-rounding call site via
-// backend/utils/money.js, instead of an independently redefined helper.
 const { roundMoney: round2 } = require("../../utils/money");
-const { getMonthKey } = require("../../utils/monthKeyNormalization");
+const { getMonthKey, parseMonthKey } = require("../../utils/monthKeyNormalization");
 
 const calculateBudgetUtilization = ({ budget = 0, spent = 0 } = {}) => {
   const safeBudget = toSafeNumber(budget);
@@ -31,7 +30,6 @@ const calculateBudgetUtilization = ({ budget = 0, spent = 0 } = {}) => {
   };
 };
 
-// Ordered ascending — first tier whose `max` the utilization falls under wins.
 const STATUS_THRESHOLDS = [
   { max: 70, status: "Safe" },
   { max: 90, status: "Warning" },
@@ -62,38 +60,40 @@ const calculateBudgetStatus = ({ budget = 0, spent = 0 } = {}) => {
   };
 };
 
-const calculateBudgetStreak = (history = []) => {
-  let currentStreak = 0;
-  let longestStreak = 0;
-  let running = 0;
-  let stillCounting = true;
-  let brokeOnMissingBudget = false;
-
+const calculateBudgetStreak = (history = [], asOfDate = new Date()) => {
   if (!Array.isArray(history)) {
     return { currentStreak: 0, longestStreak: 0, streakBrokenReason: "INVALID_HISTORY" };
   }
 
-  history.forEach((month) => {
-    const monthBudget = toSafeNumber(month?.budget);
-    const monthSpent = toSafeNumber(month?.spent);
-    const budgetWasSet = monthBudget > 0;
-    const withinBudget = budgetWasSet && monthSpent <= monthBudget;
+  // Use consecutive month numbers across year boundaries.
+  const current = monthOrdinal(asOfDate);
+  const qualifying = new Set();
+  let hasCurrentBudget = false;
+  for (const entry of history) {
+    const key = parseMonthKey(entry?.month);
+    if (!key) continue;
+    const month = key.year * 12 + key.monthIndex0Based;
+    const budget = toSafeNumber(entry.budget);
+    if (month > current || budget <= 0) continue;
+    if (month === current) hasCurrentBudget = true;
+    if (toSafeNumber(entry.spent) <= budget) qualifying.add(month);
+  }
 
-    if (withinBudget) {
-      running++;
-      longestStreak = Math.max(longestStreak, running);
-      if (stillCounting) currentStreak++;
-    } else {
-      running = 0;
-      if (stillCounting && !budgetWasSet) brokeOnMissingBudget = true;
-      stillCounting = false;
-    }
-  });
+  let previous;
+  let running = 0;
+  let currentStreak = 0;
+  let longestStreak = 0;
+  for (const month of [...qualifying].sort((a, b) => a - b)) {
+    running = previous === month - 1 ? running + 1 : 1;
+    longestStreak = Math.max(longestStreak, running);
+    if (month === current) currentStreak = running;
+    previous = month;
+  }
 
   return {
     currentStreak,
     longestStreak,
-    streakBrokenReason: currentStreak === 0 && brokeOnMissingBudget ? "NO_BUDGET_THIS_MONTH" : null,
+    streakBrokenReason: hasCurrentBudget ? null : "NO_BUDGET_THIS_MONTH",
   };
 };
 
@@ -120,7 +120,7 @@ const calculateBudgetProjection = (
   }
 
   const today = asOfDate instanceof Date && !Number.isNaN(asOfDate.getTime()) ? asOfDate : new Date();
-  const daysElapsed = today.getDate();
+  const daysElapsed = calendarParts(today).day;
 
   const projectedSpent =
     daysElapsed && daysElapsed > 0
@@ -158,7 +158,6 @@ const analyze = ({ history = [], spending = {}, daysInMonth = 30, asOfDate } = {
 
   const now = asOfDate instanceof Date && !Number.isNaN(asOfDate.getTime()) ? asOfDate : new Date();
 
-  // Canonical "MMM YYYY" key (DAT-002), the form budgets are stored under.
   const currentMonthKey = getMonthKey(now);
 
   const currentMonth =
@@ -171,7 +170,7 @@ const analyze = ({ history = [], spending = {}, daysInMonth = 30, asOfDate } = {
     spent: currentMonth.spent,
     ...calculateBudgetUtilization(currentMonth),
     ...calculateBudgetStatus(currentMonth),
-    ...calculateBudgetStreak(history),
+    ...calculateBudgetStreak(history, now),
     ...calculateBudgetProjection(currentMonth, spending.dailyAverage, daysInMonth, now),
   };
 };
@@ -182,6 +181,5 @@ module.exports = {
   calculateBudgetStreak,
   calculateBudgetProjection,
   analyze,
-  // Exported (Prediction Layer V1) purely so the forecast-vs-budget risk
   STATUS_THRESHOLDS,
 };

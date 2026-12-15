@@ -1,13 +1,3 @@
-// DAT-004-T04 -- Services/ExportServices/exportRequestService.js.
-//
-// Exercised against a small in-memory fake ExportRequest model
-// (create/find/findOne) and a mocked exportGenerationService, the same
-// fast no-real-Mongo pattern exportGenerationService.test.js and
-// recurringLifecycleService.test.js use. This suite proves the
-// request-lifecycle orchestration (sync-vs-queued decision, row-limit
-// enforcement BEFORE creation, ownership scoping on every read) -- not
-// row counting/serialization, which is exportGenerationService's own,
-// already-covered contract.
 "use strict";
 
 const EXPORT_REQUEST_MODEL_PATH = "../models/ExportRequest";
@@ -27,10 +17,6 @@ function matches(doc, filter) {
   return Object.entries(filter).every(([key, cond]) => String(doc[key]) === String(cond));
 }
 
-// Minimal in-memory stand-in for the three ExportRequest calls
-// exportRequestService.js actually makes: create, find(...).sort().lean(),
-// and findOne(...).lean(). Mirrors exportGenerationCron.test.js's own
-// buildStore shape for the same model.
 function buildStore(seedDocs = []) {
   let autoId = 1;
   const state = seedDocs.map((d) => ({ ...d }));
@@ -53,6 +39,13 @@ function buildStore(seedDocs = []) {
         return doc ? { ...doc } : null;
       },
     })),
+    findOneAndUpdate: jest.fn(async (filter, update) => {
+      const doc = state.find((d) => matches(d, filter));
+      if (!doc) return null;
+      const prior = { ...doc };
+      Object.assign(doc, update.$set);
+      return prior;
+    }),
     findOneAndDelete: jest.fn(async (filter = {}) => {
       const idx = state.findIndex((d) => matches(d, filter));
       if (idx === -1) return null;
@@ -70,6 +63,7 @@ function loadService({ docs, countImpl, generateImpl } = {}) {
     generateImpl || (async () => ({ content: "content", rowCount: 0, contentType: "application/json" }))
   );
 
+  jest.doMock("fs/promises", () => ({ unlink: jest.fn().mockResolvedValue(undefined) }));
   jest.doMock(EXPORT_REQUEST_MODEL_PATH, () => store);
   jest.doMock(GENERATION_SERVICE_PATH, () => ({
     countExportRows,
@@ -246,8 +240,6 @@ describe("createExportRequest -- queued path", () => {
     const createdDoc = store.create.mock.calls[0][0];
     expect(createdDoc.userId).toBe(USER_ID);
     expect(createdDoc.status).toBe("queued");
-    // Token must be present, unguessable-length hex, and never equal to a
-    // Mongo ObjectId-style value derived from userId/timestamp.
     expect(createdDoc.downloadToken).toMatch(/^[a-f0-9]{48}$/);
   });
 
@@ -387,15 +379,40 @@ describe("resolveDownload", () => {
 
 describe("deleteExportRequest", () => {
   test("deletes an export request for the authenticated user", async () => {
+    const downloadToken = "a".repeat(48);
+    const filePath = require("path").join(__dirname, "..", "generated-exports", downloadToken + ".csv");
     const { service, store } = loadService({
-      docs: [readyRequest({ _id: "r1", userId: USER_ID })],
+      docs: [readyRequest({ _id: "r1", userId: USER_ID, downloadToken, filePath })],
     });
 
     const result = await service.deleteExportRequest({ userId: USER_ID, id: "r1" });
     expect(result.success).toBe(true);
     expect(result.id).toBe("r1");
-    expect(store.findOneAndDelete).toHaveBeenCalledWith({ _id: "r1", userId: USER_ID });
+    expect(store.findOneAndUpdate).toHaveBeenCalledWith(
+      { _id: "r1", userId: USER_ID },
+      { $set: { status: "expired", deletePending: true } },
+      { returnDocument: "before" }
+    );
+    expect(require("fs/promises").unlink).toHaveBeenCalledWith(filePath);
+    expect(store.findOneAndDelete).toHaveBeenCalledWith({ _id: "r1", userId: USER_ID, deletePending: true });
     expect(store.state).toHaveLength(0);
+  });
+
+  test.each(["queued", "ready"])("a %s request without a disk file needs no unlink", async (status) => {
+    const { service, store } = loadService({ docs: [readyRequest({ status, filePath: null })] });
+    await service.deleteExportRequest({ userId: USER_ID, id: "req1" });
+    expect(require("fs/promises").unlink).not.toHaveBeenCalled();
+    expect(store.state).toHaveLength(0);
+  });
+
+  test("a mismatched path is retained for investigation and never unlinked or downloadable", async () => {
+    const downloadToken = "a".repeat(48);
+    const { service, store } = loadService({ docs: [readyRequest({ downloadToken })] });
+    await expect(service.deleteExportRequest({ userId: USER_ID, id: "req1" })).rejects.toThrow("path mismatch");
+    expect(require("fs/promises").unlink).not.toHaveBeenCalled();
+    expect(store.state[0].deletePending).toBe(true);
+    await expect(service.resolveDownload({ userId: USER_ID, token: downloadToken }))
+      .rejects.toMatchObject({ code: "NOT_FOUND" });
   });
 
   test("throws NOT_FOUND when attempting to delete another user's export", async () => {

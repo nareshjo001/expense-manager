@@ -1,17 +1,9 @@
-// ML-003-T04 -- an abstained ML prediction is shown as an explicit
-// suggestion the user must accept, never silently auto-filled.
 import React from "react";
-import { render, screen, fireEvent, waitFor } from "@testing-library/react";
+import { act, render, screen, fireEvent, waitFor } from "@testing-library/react";
 import AddExpense from "./AddExpense";
 import { useAddExpenseMutation } from "../../hooks/mutations/useAddExpenseMutation";
 import { useUpdateExpenseMutation } from "../../hooks/mutations/useUpdateExpenseMutation";
 import { useSaveMerchantRuleMutation } from "../../hooks/mutations/useSaveMerchantRuleMutation";
-import {
-  expenseAddSuccessToast,
-  expenseAddErrorToast,
-  merchantRuleSaveSuccessToast,
-  merchantRuleSaveErrorToast,
-} from "../alertsEffects/toastMessages";
 import { queryClient } from "../../query/queryClient";
 
 jest.mock("../../hooks/mutations/useAddExpenseMutation", () => ({
@@ -74,6 +66,69 @@ function renderAddExpense() {
   return render(<AddExpense isEdit={{ enableEdit: false, expense_id: "" }} setIsEdit={jest.fn()} />);
 }
 
+describe("AddExpense category source", () => {
+  it("labels an applied merchant rule without showing an ML percentage", async () => {
+    mockPrediction({ predictedCategory: "Food", confidence: 1, source: "rule", abstained: false });
+    renderAddExpense();
+    fireEvent.change(screen.getByLabelText(/name of the expense/i), { target: { value: "Corner Cafe" } });
+
+    await waitFor(() => expect(screen.getByLabelText(/category/i)).toHaveValue("Food"));
+    expect(screen.getByText("Saved rule")).toBeInTheDocument();
+    expect(screen.queryByLabelText(/ml confidence score/i)).not.toBeInTheDocument();
+    expect(screen.queryByText(/1%/)).not.toBeInTheDocument();
+    expect(screen.queryByText(/did you mean/i)).not.toBeInTheDocument();
+
+    fireEvent.change(screen.getByLabelText(/category/i), { target: { value: "Travel" } });
+    expect(screen.queryByText("Saved rule")).not.toBeInTheDocument();
+  });
+
+  it.each([1, 92.5])("keeps an actual model score of %s percent", async confidence => {
+    mockPrediction({ predictedCategory: "Food", confidence, source: "model", abstained: false });
+    renderAddExpense();
+    fireEvent.change(screen.getByLabelText(/name of the expense/i), { target: { value: "New Cafe" } });
+
+    expect(await screen.findByLabelText(`ML confidence score: ${confidence}%`)).toHaveTextContent(`${confidence}%`);
+    expect(screen.queryByText("Saved rule")).not.toBeInTheDocument();
+  });
+
+  it("ignores a late rule response after a different merchant has a model suggestion", async () => {
+    let resolveRule;
+    const delayedRule = new Promise(resolve => { resolveRule = resolve; });
+    const readRule = jest.fn(() => delayedRule);
+    mockPrediction({ predictedCategory: "Travel", source: "model", confidence: 45, abstained: true });
+    global.fetch.mockResolvedValueOnce({ ok: true, status: 200, json: readRule });
+    renderAddExpense();
+    const name = screen.getByLabelText(/name of the expense/i);
+    fireEvent.change(name, { target: { value: "Corner Cafe" } });
+    await waitFor(() => expect(readRule).toHaveBeenCalledTimes(1));
+
+    fireEvent.change(name, { target: { value: "Train fare" } });
+    await screen.findByText(/did you mean/i);
+    await act(async () => {
+      resolveRule({ predictedCategory: "Food", source: "rule", confidence: 1 });
+    });
+
+    expect(screen.queryByText("Saved rule")).not.toBeInTheDocument();
+    expect(screen.getByLabelText(/category/i)).toHaveValue("");
+    expect(screen.getByText("Travel")).toBeInTheDocument();
+  });
+
+  it("drops the old label immediately when switching merchants", async () => {
+    mockPrediction({ predictedCategory: "Food", source: "rule", confidence: 1 });
+    renderAddExpense();
+    const name = screen.getByLabelText(/name of the expense/i);
+    fireEvent.change(name, { target: { value: "Corner Cafe" } });
+    await screen.findByText("Saved rule");
+
+    fireEvent.change(name, { target: { value: "AB" } });
+    expect(screen.queryByText("Saved rule")).not.toBeInTheDocument();
+    mockPrediction({ predictedCategory: "Food", source: "model", confidence: 84 });
+    fireEvent.change(name, { target: { value: "ABC Cafe" } });
+    expect(await screen.findByLabelText("ML confidence score: 84%")).toBeInTheDocument();
+    expect(screen.queryByText("Saved rule")).not.toBeInTheDocument();
+  });
+});
+
 describe("AddExpense -- abstained ML predictions shown as a suggestion (ML-003-T04)", () => {
   it("does NOT auto-fill the category when the prediction is abstained, and shows a suggestion instead", async () => {
     mockPrediction({ predictedCategory: "Personal Care", confidence: 62, abstained: true, abstentionReason: "low_confidence" });
@@ -84,7 +139,6 @@ describe("AddExpense -- abstained ML predictions shown as a suggestion (ML-003-T
     expect(await screen.findByText(/did you mean/i)).toBeInTheDocument();
     expect(screen.getByText("Personal Care")).toBeInTheDocument();
     expect(screen.getByLabelText(/category/i)).toHaveValue("");
-    // The committed-confidence badge is for auto-filled predictions only -- must not appear alongside a suggestion.
     expect(screen.queryByLabelText(/ml confidence score/i)).not.toBeInTheDocument();
   });
 

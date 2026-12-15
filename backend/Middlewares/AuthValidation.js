@@ -1,22 +1,17 @@
 const Joi = require('joi');
+const { parseDateRange } = require('../utils/calendarDateRange');
 const { authSchemas, validateAuthRequest } = require('../Services/AuthServices/validation.service');
-// EXP-002-T02 -- see this module's own header comment for why this is a
-// VALUE-level reuse (366) rather than an import from sia/financialQueryService.js.
 const { MAX_PERIOD_SPAN_DAYS } = require('../utils/dateRangeLimits');
 
-// Signup request validation middleware
 const signupValidation = validateAuthRequest(authSchemas.signup);
 
-// Login request validation middleware
 const loginValidation = validateAuthRequest(authSchemas.login);
 const emailOnlyValidation = validateAuthRequest(authSchemas.emailOnly);
 const verifyOtpValidation = validateAuthRequest(authSchemas.verifyOtp);
 const resetPasswordValidation = validateAuthRequest(authSchemas.resetPassword);
 
-// Add Expense request validation middleware
 const expenseValidation = (req, res, next) => {
     
-    // Define Joi validation rules for expense data
     const schema = Joi.object({
         id: Joi.string().required(),
         expenseName: Joi.string().required(),
@@ -24,13 +19,11 @@ const expenseValidation = (req, res, next) => {
         expenseAmount: Joi.number().positive().required(),
         expenseDate: Joi.date().required(),
         expenseDescription: Joi.string().allow('').optional(),
-    }).unknown(true); // Allow extra fields in request body
+    }).unknown(true);
 
-    // Validate incoming request body
     const { error } = schema.validate(req.body, { abortEarly: true });
      
     if(error)  {
-        // Capitalize the first letter of the error message
         const rawMessage = error.details[0].message.replace(/"/g, '');
         const message = rawMessage.charAt(0).toUpperCase() + rawMessage.slice(1);
         
@@ -40,25 +33,21 @@ const expenseValidation = (req, res, next) => {
         });
     }
 
-    // Validation passed → move to next middleware/controller
     next();
 }
 
-// Add Income request validation middleware
 const addIncomeValidation = (req, res, next) => {
 
     const schema = Joi.object({
-        // Remediation Workstream B -- required client-generated idempotency
         id: Joi.string().required(),
         incomeSource: Joi.string().trim().min(1).required(),
         incomeAmount: Joi.number().positive().required(),
         incomeDate: Joi.date().required(),
-    }).unknown(true); // Allow extra fields in request body
+    }).unknown(true);
 
     const { error } = schema.validate(req.body, { abortEarly: true });
 
     if (error) {
-        // Capitalize the first letter of the error message
         const rawMessage = error.details[0].message.replace(/"/g, '');
         const message = rawMessage.charAt(0).toUpperCase() + rawMessage.slice(1);
 
@@ -71,18 +60,16 @@ const addIncomeValidation = (req, res, next) => {
     next();
 };
 
-// Edit Income request validation middleware
 const editIncomeValidation = (req, res, next) => {
 
     const schema = Joi.object({
         incomeId: Joi.string().required(),
         newAmount: Joi.number().positive().required(),
-    }).unknown(true); // Allow extra fields in request body
+    }).unknown(true);
 
-    const { error } = schema.validate(req.body, { abortEarly: true });
+    const { error, value } = schema.validate(req.body, { abortEarly: true });
 
     if (error) {
-        // Capitalize the first letter of the error message
         const rawMessage = error.details[0].message.replace(/"/g, '');
         const message = rawMessage.charAt(0).toUpperCase() + rawMessage.slice(1);
 
@@ -92,11 +79,12 @@ const editIncomeValidation = (req, res, next) => {
         });
     }
 
+    // Convert amounts before the paise hook runs.
+    req.body.newAmount = value.newAmount;
     next();
 };
 
 
-// Account-deletion request validation.
 const requestDeletionValidation = (req, res, next) => {
     const schema = Joi.object({
         password: Joi.string().min(1).required(),
@@ -118,7 +106,6 @@ const requestDeletionValidation = (req, res, next) => {
 };
 
 
-// GET /expense/search query validation (route boundary, per this feature's own "Technical design" section: "Put validation at the route boundary").
 const expenseSearchValidation = (req, res, next) => {
     const schema = Joi.object({
         startDate: Joi.date().required(),
@@ -129,7 +116,7 @@ const expenseSearchValidation = (req, res, next) => {
         maxAmount: Joi.number().min(0).optional(),
         isRecurring: Joi.boolean().optional(),
     })
-        .unknown(true) // limit/cursor remain utils/pagination.js's own responsibility
+        .unknown(true)
         .custom((value, helpers) => {
             if (value.endDate < value.startDate) {
                 return helpers.error('dateRange.order');
@@ -149,7 +136,12 @@ const expenseSearchValidation = (req, res, next) => {
             'amountRange.order': 'maxAmount must not be less than minAmount',
         });
 
-    const { error, value } = schema.validate(req.query, { abortEarly: true, convert: true });
+    // Capture calendar dates before Joi turns them into timestamps.
+    const { dateFrom, dateTo } = parseDateRange(req.query.startDate, req.query.endDate);
+    const { error, value } = schema.validate(
+        { ...req.query, startDate: dateFrom, endDate: dateTo },
+        { abortEarly: true, convert: true }
+    );
 
     if (error) {
         const rawMessage = error.details[0].message.replace(/"/g, '');
@@ -161,7 +153,6 @@ const expenseSearchValidation = (req, res, next) => {
         });
     }
 
-    // Query as Joi validated it, not the raw strings, so it never re-parses what already passed.
     req.query = { ...req.query, ...value };
     next();
 };

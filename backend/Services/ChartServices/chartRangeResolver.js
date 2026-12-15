@@ -1,42 +1,33 @@
-// Date range resolution for chart queries, in server local time.
+const { parseDateRange } = require('../../utils/calendarDateRange');
+const { calendarParts } = require('../../utils/appCalendar');
 
-// Resolve start and end of a calendar month.
-const resolveMonthRange = (year, month) => {
-    const startDate = new Date(year, month - 1, 1);
-    const endDate = new Date(year, month, 0, 23, 59, 59, 999);
-    return { startDate, endDate };
+// UTC arithmetic normalizes labels before resolving local boundaries.
+const dateLabel = (year, month, day) => new Date(Date.UTC(year, month - 1, day)).toISOString().slice(0, 10);
+
+const range = (first, last) => {
+    const { dateFrom, dateTo } = parseDateRange(first, last);
+    return { startDate: dateFrom, endDate: dateTo };
 };
 
-// Resolve start and end of a calendar year.
-const resolveYearRange = (year) => {
-    const startDate = new Date(year, 0, 1);
-    const endDate = new Date(year + 1, 0, 0, 23, 59, 59, 999);
-    return { startDate, endDate };
-};
+const resolveMonthRange = (year, month) =>
+    range(dateLabel(year, month, 1), dateLabel(year, Number(month) + 1, 0));
 
-// Resolve start and end of the current month.
+const resolveYearRange = year => range(dateLabel(year, 1, 1), dateLabel(year, 12, 31));
+
 const resolveCurrentMonthRange = () => {
-    const now = new Date();
-    return resolveMonthRange(now.getFullYear(), now.getMonth() + 1);
+    const { year, month } = calendarParts();
+    return resolveMonthRange(year, month);
 };
 
-// Resolve start and end of the current year.
-const resolveCurrentYearRange = () => {
-    const now = new Date();
-    return resolveYearRange(now.getFullYear());
-};
+const resolveCurrentYearRange = () => resolveYearRange(calendarParts().year);
 
-// Resolve a range spanning the earliest to latest given year.
-const resolveMultiYearRange = (years) => {
-    const startDate = new Date(Math.min(...years), 0, 1);
-    const endDate = new Date(Math.max(...years), 11, 31, 23, 59, 59, 999);
-    return { startDate, endDate };
-};
+const resolveMultiYearRange = years =>
+    range(dateLabel(Math.min(...years), 1, 1), dateLabel(Math.max(...years), 12, 31));
 
-// Resolve an unbounded range covering all history.
 const resolveAllTime = () => null;
 
 module.exports = {
+    calendarParts,
     resolveMonthRange,
     resolveYearRange,
     resolveCurrentMonthRange,

@@ -1,16 +1,29 @@
 const { UserModel } = require('../../config/Schemas');
 const { getCategoryBreakdown } = require('../../Services/ChartServices/chart.service');
-const { resolveYearRange, resolveCurrentMonthRange } = require('../../Services/ChartServices/chartRangeResolver');
+const { resolveYearRange, resolveMonthRange, resolveCurrentMonthRange } = require('../../Services/ChartServices/chartRangeResolver');
 const { getCache, setCache } = require('../../utils/expenseCache');
 
 const getPieCategoryData  = async (req, res) => {
     try {
-        // Extract year from query parameters
-        const { year, type } = req.query;
+        const { year, month, type } = req.query;
+        if (month !== undefined && (year !== undefined ||
+            typeof month !== 'string' || !/^[1-9]\d{3}-(0[1-9]|1[0-2])$/.test(month))) {
+            return res.status(400).json({ success: false, message: 'Provide either a month as YYYY-MM or a year' });
+        }
 
-        const cacheKey = `pie:${req.userId}:${year || 'month'}:${type || 'total'}`;
+        // Keep the cache key and query in the same month across midnight.
+        let range;
+        if (year) {
+            range = resolveYearRange(Number(year));
+        } else if (month) {
+            const [selectedYear, selectedMonth] = month.split('-').map(Number);
+            range = resolveMonthRange(selectedYear, selectedMonth);
+        } else {
+            range = resolveCurrentMonthRange();
+        }
+        const { startDate, endDate } = range;
+        const cacheKey = `pie:${req.userId}:${year ? 'year' : 'month'}:${startDate.getTime()}:${type || 'total'}`;
 
-        // Check cache first
         const cachedData = await getCache(cacheKey);
         if (cachedData) {
             return res.status(200).json({
@@ -20,18 +33,11 @@ const getPieCategoryData  = async (req, res) => {
             });
         }
 
-        // Validate user
         const user = await UserModel.findById(req.userId);
         if (!user) {
             return res.status(401).json({ message: 'User does not exist', success: false });
         }
 
-        // Resolve date range: selected year if provided, else current month
-        const { startDate, endDate } = year
-            ? resolveYearRange(Number(year))
-            : resolveCurrentMonthRange();
-
-        // Category totals or counts for the resolved range
         const result = await getCategoryBreakdown({
             userId: req.userId,
             startDate,
@@ -39,14 +45,11 @@ const getPieCategoryData  = async (req, res) => {
             type
         });
 
-        // Store in cache
         await setCache(cacheKey, result);
 
-        // Send success response
         res.status(200).json({ success: true, data: result });
 
     } catch(err) {
-        // Handle server errors
         console.error("Error in getcountforpie:", err);
         res.status(500).json({ message: "Internal Server Error", success: false });
     }

@@ -1,11 +1,3 @@
-// DAT-004-T0X -- Services/ExportServices/exportGenerationService.js.
-//
-// Exercised against small in-memory fake ExpenseModel/IncomeModel/
-// BudgetModel (countDocuments + find().lean()), the same fast
-// no-real-Mongo pattern recurringLifecycleService.test.js uses. money.js/
-// moneyView.js are left un-mocked -- they are pure functions with no DB
-// access, so there is no reason to fake the exact formatting logic this
-// module is supposed to be exercising.
 "use strict";
 
 const SCHEMAS_PATH = "../config/Schemas";
@@ -19,6 +11,7 @@ function matchesFilter(doc, filter) {
     const value = doc[key];
     if (cond && typeof cond === "object" && !(cond instanceof Date)) {
       if ("$gte" in cond && !(value >= cond.$gte)) return false;
+      if ("$lt" in cond && !(value < cond.$lt)) return false;
       if ("$lte" in cond && !(value <= cond.$lte)) return false;
       return true;
     }
@@ -116,7 +109,7 @@ describe("countExportRows", () => {
       dateTo: new Date("2030-02-01"),
     });
 
-    expect(count).toBe(2); // both counted despite the out-of-range window
+    expect(count).toBe(2);
     const filterUsed = BudgetModel.countDocuments.mock.calls[0][0];
     expect(filterUsed).toEqual({ userId: USER_ID });
   });
@@ -182,6 +175,17 @@ describe("countExportRows", () => {
 });
 
 describe("generateExportPayload -- money and date formatting", () => {
+  test("CSV and JSON expense rows reconcile with the same chart total for legacy values", async () => {
+    const expenses = [expenseDoc({ expenseAmount: 1.005 }), expenseDoc({ _id: "e2", expenseAmount: 1.005 })];
+    const { service } = loadService({ expenses });
+    const generate = (format) => service.generateExportPayload({ userId: USER_ID, domain: "expenses", format });
+    const rows = JSON.parse((await generate("json")).content).data;
+    expect(rows.map(r => r.amount)).toEqual(["1.01", "1.01"]);
+    expect((await generate("csv")).content.match(/1\.01/g)).toHaveLength(2);
+    const { sumByField } = require("../utils/aggregationHelpers");
+    expect(sumByField(expenses, "expenseAmount")).toBe(2.02);
+  });
+
   test("formats money fields as exact 2-decimal-place strings, derived via toMinorUnits/toRupees", async () => {
     const { service } = loadService({
       expenses: [expenseDoc({ expenseAmount: 649 }), expenseDoc({ _id: "e2", expenseAmount: 100.5 })],
@@ -274,7 +278,6 @@ describe("generateExportPayload -- CSV", () => {
     const { content } = await service.generateExportPayload({ userId: USER_ID, domain: "expenses", format: "csv" });
 
     expect(content).toContain("'=SUM(A1:A2)");
-    // The raw, unguarded formula string never appears as its own cell.
     expect(content).not.toContain(",=SUM(A1:A2),");
   });
 
@@ -310,8 +313,7 @@ describe("generateExportPayload -- row-limit enforcement", () => {
     jest.doMock(SCHEMAS_PATH, () => ({ ExpenseModel, IncomeModel, BudgetModel }));
     jest.doMock(EXPORT_TYPES_PATH, () => {
       const actual = jest.requireActual(EXPORT_TYPES_PATH);
-      // Override just the ceiling, keeping every real csvRow/sanitizeCsvCell/
-      // domain-validation behaviour this module also depends on.
+      // Lower only the row ceiling to keep the fixture small.
       return { ...actual, MAX_EXPORT_ROWS: 2 };
     });
     const service = require("../Services/ExportServices/exportGenerationService");

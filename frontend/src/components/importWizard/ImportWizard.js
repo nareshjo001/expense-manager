@@ -17,20 +17,6 @@ import {
   importCommitErrorToast,
 } from "../alertsEffects/toastMessages";
 
-// IMP-001 -- CSV bulk import wizard: upload -> map columns -> preview
-// every row (with validation errors, a duplicate-expense warning, and a
-// suggested category) -> accept/skip each row -> commit. One component
-// with an internal step state ("upload" | "mapping" | "preview" | "done"),
-// same single-big-component posture ReceiptDetail.js already uses for an
-// analogous multi-part receipt-inbox view, rather than splitting each step
-// into its own file.
-
-// Plain-language messages for the contract's file-level errorCodes,
-// shown inline on the upload step. Kept as its own copy (not imported
-// from toastMessages.js, which keeps its own private IMPORT_ERROR_MESSAGES
-// for the session-create toast) -- same errorCode -> message lookup shape
-// RECEIPT_LINK_ERROR_MESSAGES/EXPORT_ERROR_MESSAGES use elsewhere, just
-// scoped to this component instead of exported.
 const IMPORT_FILE_ERROR_MESSAGES = {
   IMPORT_EMPTY_FILE: "That file is empty.",
   IMPORT_TOO_MANY_ROWS: "This file has too many rows -- the limit is 5,000.",
@@ -38,13 +24,13 @@ const IMPORT_FILE_ERROR_MESSAGES = {
   FILE_TOO_LARGE: "This file is too large to upload.",
 };
 
-// Plain-language labels for a preview row's validationErrors codes.
 const ROW_ERROR_MESSAGES = {
   MISSING_DATE: "Missing date",
   INVALID_DATE: "Invalid date",
   MISSING_AMOUNT: "Missing amount",
   INVALID_AMOUNT: "Invalid amount",
   MISSING_MERCHANT: "Missing merchant name",
+  MISSING_CATEGORY: "Enter a category before accepting this row.",
 };
 
 const MAPPING_FIELDS = [
@@ -58,6 +44,19 @@ const EMPTY_MAPPING = { date: "", amount: "", merchant: "", category: "" };
 
 const ROW_DECISION_ERROR_FALLBACK = "Couldn't save this row's decision. Please try again.";
 
+function savedCategory(row) {
+  return row.resolvedCategory ?? (row.mapped?.expenseCategory?.trim() || row.suggestedCategory?.trim() || "");
+}
+
+function skipReason(row) {
+  if (row.decision === "skip") return "Skipped during review";
+  if (row.validationErrors?.length) {
+    return row.validationErrors.map((code) => code === "MISSING_CATEGORY"
+      ? "Missing category" : ROW_ERROR_MESSAGES[code] || code).join(", ");
+  }
+  return "Not accepted during review";
+}
+
 const ImportWizard = () => {
   const [step, setStep] = useState("upload");
   const [selectedFile, setSelectedFile] = useState(null);
@@ -66,7 +65,7 @@ const ImportWizard = () => {
   const [uploadError, setUploadError] = useState(null);
   const [sessionId, setSessionId] = useState(null);
   const [rowActionError, setRowActionError] = useState(null);
-  const [pendingRowIndex, setPendingRowIndex] = useState(null);
+  const [categoryEdits, setCategoryEdits] = useState({});
   const [committedSession, setCommittedSession] = useState(null);
 
   const fileInputRef = useRef(null);
@@ -116,15 +115,10 @@ const ImportWizard = () => {
     setUploadError(null);
     setSessionId(null);
     setRowActionError(null);
-    setPendingRowIndex(null);
+    setCategoryEdits({});
     setCommittedSession(null);
   };
 
-  // No separate "upload" button -- picking a file immediately previews its
-  // headers, same "the file input's onChange itself is the action" shape
-  // BillUpload.js's own handleFileChange uses for the client-side part of
-  // its file selection (this one just also fires the network call, since
-  // there's no local-only validation step worth gating it behind here).
   const handleFileChange = (e) => {
     const file = e.target.files[0];
     if (!file) return;
@@ -167,9 +161,7 @@ const ImportWizard = () => {
 
   const isMappingComplete = Boolean(mapping.date && mapping.amount && mapping.merchant);
 
-  // Reuses the ORIGINAL File object kept in state from the upload step --
-  // never re-prompts for upload, per the contract needing the file again
-  // to create the session.
+  // Reuse the original file when applying the mapping.
   const handlePreview = () => {
     if (!selectedFile || !isMappingComplete) return;
 
@@ -195,38 +187,46 @@ const ImportWizard = () => {
     );
   };
 
-  // No success toast per row decision -- see toastMessages.js's own
-  // comment on IMPORT_ERROR_MESSAGES for why (the row list's own state is
-  // the feedback). A failure surfaces as an inline banner instead, next to
-  // the row list it's about.
+  const busy = decideRowMutation.isPending || commitMutation.isPending;
   const handleRowDecision = (rowIndex, decision) => {
-    if (!sessionId) return;
+    if (!sessionId || busy) return;
 
     setRowActionError(null);
-    setPendingRowIndex(rowIndex);
-
+    const category = decision === "accept" ? categoryEdits[rowIndex]?.trim() : undefined;
     decideRowMutation.mutate(
-      { id: sessionId, rowIndex, decision },
+      { id: sessionId, rowIndex, decision, category },
       {
-        onSuccess: () => setPendingRowIndex(null),
+        onSuccess: () => setCategoryEdits((prev) => {
+          const next = { ...prev };
+          delete next[rowIndex];
+          return next;
+        }),
         onError: (error) => {
-          setPendingRowIndex(null);
-          setRowActionError(error.response?.data?.message || ROW_DECISION_ERROR_FALLBACK);
+          const data = error.response?.data;
+          const reason = data?.validationErrors?.map((code) => ROW_ERROR_MESSAGES[code] || code).join(", ");
+          setRowActionError(`Row ${rowIndex + 1} · ${reason || data?.message || ROW_DECISION_ERROR_FALLBACK}`);
         },
       }
     );
   };
 
-  const hasRowErrors = (row) => Array.isArray(row.validationErrors) && row.validationErrors.length > 0;
-
-  const acceptedRows = rows.filter((row) => row.decision === "accept");
+  const previewRows = rows.map((row) => {
+    const saved = savedCategory(row);
+    const category = categoryEdits[row.rowIndex] ?? saved;
+    const errors = (row.validationErrors || []).filter((code) => code !== "MISSING_CATEGORY");
+    if (!category.trim()) errors.push("MISSING_CATEGORY");
+    return { row, category, errors, edited: category !== saved };
+  });
+  const acceptedRows = previewRows.filter(({ row }) => row.decision === "accept");
   const skippedRows = rows.filter((row) => row.decision === "skip");
   const pendingRows = rows.filter((row) => row.decision === "pending");
-  const errorRows = rows.filter(hasRowErrors);
-  const commitCount = rows.filter((row) => row.decision === "accept" && !hasRowErrors(row)).length;
+  const errorRows = previewRows.filter(({ errors }) => errors.length);
+  const commitCount = acceptedRows.filter(({ errors, edited }) => !errors.length && !edited).length;
+  const needsReview = acceptedRows.length !== commitCount;
+  const canCommit = commitCount > 0 && !busy && !needsReview;
 
   const handleCommit = () => {
-    if (!sessionId || commitCount === 0) return;
+    if (!sessionId || !canCommit) return;
 
     commitMutation.mutate(sessionId, {
       onSuccess: (result) => {
@@ -334,6 +334,7 @@ const ImportWizard = () => {
           <div className="import-wizard-mapping">
             <p className="import-wizard-hint">
               Match each column in your file to an expense field. We've pre-filled our best guess below.
+              If your file has no category column, review suggestions or enter categories in the next step.
             </p>
 
             <div className="import-mapping-grid">
@@ -395,7 +396,7 @@ const ImportWizard = () => {
                 <>
                   <div className="import-wizard-totals">
                     <span className="import-wizard-total import-wizard-total--accepted">
-                      {acceptedRows.length} accepted
+                      {commitCount} accepted
                     </span>
                     <span className="import-wizard-total import-wizard-total--skipped">
                       {skippedRows.length} skipped
@@ -413,10 +414,11 @@ const ImportWizard = () => {
                   )}
 
                   <ul className="import-row-list">
-                    {rows.map((row) => {
-                      const rowHasErrors = hasRowErrors(row);
+                    {previewRows.map(({ row, category, errors, edited }) => {
+                      const rowHasErrors = errors.length > 0;
                       const mapped = row.mapped || {};
-                      const isRowPending = pendingRowIndex === row.rowIndex && decideRowMutation.isPending;
+                      const locked = busy || Boolean(row.committedExpenseId);
+                      const accepted = row.decision === "accept";
 
                       return (
                         <li key={row.rowIndex} className={`import-row-item import-row-item--${row.decision}`}>
@@ -425,9 +427,21 @@ const ImportWizard = () => {
                             <span className="import-row-meta">
                               {formatMoney(mapped.expenseAmount)}
                               {mapped.expenseDate ? ` · ${mapped.expenseDate}` : ""}
-                              {mapped.expenseCategory ? ` · ${mapped.expenseCategory}` : ""}
                             </span>
                             <span className="import-row-raw">Raw: {(row.raw || []).join(" | ")}</span>
+                            <label className="import-row-category">
+                              Category
+                              <input
+                                aria-label={`Category for row ${row.rowIndex + 1}`}
+                                value={category}
+                                disabled={locked}
+                                placeholder="Enter category"
+                                onChange={(event) => {
+                                  const value = event.target.value;
+                                  setCategoryEdits((prev) => ({ ...prev, [row.rowIndex]: value }));
+                                }}
+                              />
+                            </label>
                           </div>
 
                           <div className="import-row-flags">
@@ -443,7 +457,7 @@ const ImportWizard = () => {
                             )}
                             {rowHasErrors && (
                               <ul className="import-row-errors">
-                                {row.validationErrors.map((code) => (
+                                {errors.map((code) => (
                                   <li key={code}>{ROW_ERROR_MESSAGES[code] || code}</li>
                                 ))}
                               </ul>
@@ -455,16 +469,16 @@ const ImportWizard = () => {
                               type="button"
                               className="import-row-accept-btn"
                               onClick={() => handleRowDecision(row.rowIndex, "accept")}
-                              disabled={rowHasErrors || isRowPending || row.decision === "accept"}
+                              disabled={rowHasErrors || locked || (accepted && !edited)}
                               title={rowHasErrors ? "Fix this row's errors before accepting it" : undefined}
                             >
-                              Accept
+                              {accepted && edited ? "Save category" : "Accept"}
                             </button>
                             <button
                               type="button"
                               className="import-row-skip-btn"
                               onClick={() => handleRowDecision(row.rowIndex, "skip")}
-                              disabled={isRowPending || row.decision === "skip"}
+                              disabled={locked || row.decision === "skip"}
                             >
                               Skip
                             </button>
@@ -474,12 +488,15 @@ const ImportWizard = () => {
                     })}
                   </ul>
 
+                  {needsReview && (
+                    <p role="status" className="import-wizard-hint">Save your changes or skip the affected rows before committing.</p>
+                  )}
                   <div className="import-wizard-actions">
                     <button
                       type="button"
                       className="import-wizard-primary-btn"
                       onClick={handleCommit}
-                      disabled={commitCount === 0 || commitMutation.isPending}
+                      disabled={!canCommit}
                     >
                       {commitMutation.isPending ? "Committing…" : `Commit ${commitCount} row${commitCount === 1 ? "" : "s"}`}
                     </button>
@@ -496,6 +513,16 @@ const ImportWizard = () => {
               {committedSession.committedCount} expense{committedSession.committedCount === 1 ? "" : "s"} added,{" "}
               {committedSession.skippedCount} skipped.
             </p>
+            {committedSession.skippedCount > 0 && committedSession.rows && (
+              <details>
+                <summary>Why rows were skipped</summary>
+                <ul>
+                  {committedSession.rows.filter((row) => !row.committedExpenseId).map((row) => (
+                    <li key={row.rowIndex}>Row {row.rowIndex + 1} · {skipReason(row)}</li>
+                  ))}
+                </ul>
+              </details>
+            )}
 
             <div className="import-wizard-actions">
               <Link to="/" className="import-wizard-primary-btn import-wizard-link-btn">

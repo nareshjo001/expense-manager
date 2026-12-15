@@ -1,6 +1,5 @@
 "use strict";
 
-// ImportSession preview lifecycle: parse headers, create a preview session (map + validate every row, enrich with T05's duplicate/category suggestions), and read/decide against it.
 const ImportSession = require("../../models/ImportSession");
 const { parseCsv, ERROR_CODES: CSV_ERROR_CODES } = require("../../utils/csvStreamParser");
 const {
@@ -9,7 +8,7 @@ const {
   IMPORT_SESSION_STATUSES,
   IMPORT_ROW_DECISION_VALUES,
 } = require("../../utils/importTypes");
-const { suggestColumnMapping, mapAndValidateRow } = require("./importMappingService");
+const { suggestColumnMapping, mapAndValidateRow, evaluateImportRow } = require("./importMappingService");
 
 const ERROR_CODES = Object.freeze({
   ...CSV_ERROR_CODES,
@@ -19,6 +18,7 @@ const ERROR_CODES = Object.freeze({
   SESSION_NOT_PREVIEWING: "IMPORT_SESSION_NOT_PREVIEWING",
   ROW_NOT_FOUND: "IMPORT_ROW_NOT_FOUND",
   INVALID_DECISION: "IMPORT_INVALID_DECISION",
+  INVALID_ROW: "IMPORT_INVALID_ROW",
 });
 
 function makeError(message, code) {
@@ -40,7 +40,6 @@ function parseCsvOrThrow(fileBuffer) {
   try {
     return parseCsv(fileBuffer.toString("utf8"));
   } catch (err) {
-    // Js) -- re-thrown as-is (a fresh Error carrying the same code) so callers never need to know parseCsv is what threw.
     throw makeError(err.message, err.code);
   }
 }
@@ -59,7 +58,7 @@ function assertRequiredMapping(columnMapping) {
   }
 }
 
-// T05's module may not exist yet, or may throw/return a bad shape -- preview creation must never fail because of it.
+// Suggestions are optional and must not block preview.
 async function safeEnrichRows({ userId, mappedRows }) {
   const fallback = () => mappedRows.map(() => ({ duplicateCandidateExpenseId: null, suggestedCategory: null }));
   try {
@@ -78,17 +77,18 @@ async function safeEnrichRows({ userId, mappedRows }) {
   }
 }
 
-// { fileBuffer } -> { headerRow, suggestedMapping }. Used by the
-// "upload and see your columns" step, before any session is created.
 async function previewImportHeaders({ fileBuffer }) {
   assertFileSize(fileBuffer);
   const { headerRow } = parseCsvOrThrow(fileBuffer);
   return { headerRow, suggestedMapping: suggestColumnMapping({ headerRow }) };
 }
 
-// Plain-object shape returned to callers (controllers/frontend) --
-// never leaks userId or any raw Mongo internal beyond string ids.
-function toSafeShape(sessionDoc) {
+function previewFields(row) {
+  const { normalizedCategory, validationErrors } = evaluateImportRow(row);
+  return { resolvedCategory: normalizedCategory, validationErrors };
+}
+
+function sessionFields(sessionDoc) {
   return {
     id: String(sessionDoc._id),
     originalFilename: sessionDoc.originalFilename,
@@ -98,11 +98,17 @@ function toSafeShape(sessionDoc) {
     committedCount: sessionDoc.committedCount,
     skippedCount: sessionDoc.skippedCount,
     createdAt: sessionDoc.createdAt,
+  };
+}
+
+function toSafeShape(sessionDoc) {
+  return {
+    ...sessionFields(sessionDoc),
     rows: sessionDoc.rows.map((r) => ({
       rowIndex: r.rowIndex,
       raw: r.raw,
       mapped: r.mapped,
-      validationErrors: r.validationErrors,
+      ...previewFields(r),
       duplicateCandidateExpenseId: r.duplicateCandidateExpenseId ? String(r.duplicateCandidateExpenseId) : null,
       suggestedCategory: r.suggestedCategory,
       decision: r.decision,
@@ -111,12 +117,8 @@ function toSafeShape(sessionDoc) {
   };
 }
 
-// Same as toSafeShape but without `rows` -- for the list view, which
-// only needs a lightweight rowCount, not every row's full payload.
 function toSafeListShape(sessionDoc) {
-  const full = toSafeShape(sessionDoc);
-  const { rows, ...rest } = full;
-  return { ...rest, rowCount: rows.length };
+  return { ...sessionFields(sessionDoc), rowCount: sessionDoc.rows.length };
 }
 
 async function createImportSessionPreview({ userId, originalFilename, fileBuffer, columnMapping }) {
@@ -141,7 +143,6 @@ async function createImportSessionPreview({ userId, originalFilename, fileBuffer
     committedExpenseId: null,
   }));
 
-  // Js) -- no separate constructor + instance-method mock needed for this call site.
   const sessionDoc = await ImportSession.create({
     userId,
     originalFilename: originalFilename || null,
@@ -164,7 +165,7 @@ async function listImportSessionsSafeShape({ userId }) {
   return docs.map(toSafeListShape);
 }
 
-async function decideImportRow({ userId, sessionId, rowIndex, decision }) {
+async function decideImportRow({ userId, sessionId, rowIndex, decision, category }) {
   const validTargets = IMPORT_ROW_DECISION_VALUES.filter((v) => v !== "pending");
   if (!validTargets.includes(decision)) {
     throw makeError(`decision must be one of: ${validTargets.join(", ")}.`, ERROR_CODES.INVALID_DECISION);
@@ -183,10 +184,31 @@ async function decideImportRow({ userId, sessionId, rowIndex, decision }) {
     throw makeError("Row index is out of bounds for this session.", ERROR_CODES.ROW_NOT_FOUND);
   }
 
-  doc.rows[index].decision = decision;
-  await doc.save();
+  const row = doc.rows[index];
+  const updates = { [`rows.${index}.decision`]: decision };
+  if (row.committedExpenseId) {
+    throw makeError("This row was already saved. Retry the import to finish.", ERROR_CODES.INVALID_DECISION);
+  }
+  if (decision === "accept") {
+    const { normalizedCategory, validationErrors } = evaluateImportRow(row, category);
+    if (validationErrors.length) {
+      const error = makeError("Correct this row before accepting it.", ERROR_CODES.INVALID_ROW);
+      error.validationErrors = validationErrors;
+      throw error;
+    }
+    updates[`rows.${index}.mapped.expenseCategory`] = normalizedCategory;
+  }
 
-  return toSafeShape(doc);
+  // The session can be claimed between the read and the update.
+  const updated = await ImportSession.findOneAndUpdate(
+    { _id: sessionId, userId, status: IMPORT_SESSION_STATUSES.PREVIEWING, [`rows.${index}.committedExpenseId`]: null },
+    { $set: updates },
+    { new: true }
+  );
+  if (!updated) {
+    throw makeError("This preview changed. Refresh before editing.", ERROR_CODES.SESSION_NOT_PREVIEWING);
+  }
+  return toSafeShape(updated);
 }
 
 module.exports = {

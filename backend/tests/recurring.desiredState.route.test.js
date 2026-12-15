@@ -1,4 +1,3 @@
-// Recurring-state authority remediation -- REAL route-level coverage for
 "use strict";
 
 const jwt = require("jsonwebtoken");
@@ -39,13 +38,11 @@ const OTHER_USER_ID = "64f1a2b3c4d5e6f7a8b9c0bb";
 const EXPENSE_ID = "64f1a2b3c4d5e6f7a8b9c0cc";
 const OTHER_EXPENSE_ID = "64f1a2b3c4d5e6f7a8b9c0dd";
 
-// A stateful, in-memory stand-in for models/RecurringExpense.js's real
 function makeRecurringExpenseModel() {
-  const store = new Map(); // key: `${userId}:${expenseId}` -> plain doc
+  const store = new Map();
   const perKeyChain = new Map();
   let idCounter = 0;
 
-  // Deterministic concurrency control (never a real sleep/timer): when
   let gate = null;
   let callCount = 0;
 
@@ -75,7 +72,6 @@ function makeRecurringExpenseModel() {
     try {
       if (store.has(k)) {
         if (!existedBeforeThisTurn && upsert) {
-          // Another concurrent call committed its insert while this one was
           const err = new Error(
             `E11000 duplicate key error collection: test.recurringExpenses index: userId_1_expenseId_1 dup key: { userId: "${filter.userId}", expenseId: "${filter.expenseId}" }`
           );
@@ -83,7 +79,6 @@ function makeRecurringExpenseModel() {
           err.name = "MongoServerError";
           throw err;
         }
-        // Already exists -- $setOnInsert must never overwrite it.
         return { ...store.get(k) };
       }
       if (!upsert) return null;
@@ -98,6 +93,7 @@ function makeRecurringExpenseModel() {
   async function findOneAndDelete(filter) {
     const k = key(filter.userId, filter.expenseId);
     const existing = store.get(k);
+    if (filter.posting && existing && existing.posting === filter.posting.$ne) return null;
     store.delete(k);
     return existing ? { ...existing } : null;
   }
@@ -108,8 +104,6 @@ function makeRecurringExpenseModel() {
     return doc ? { ...doc } : null;
   }
 
-  // Supports recurringStateService.js's batched read (`.find({userId,
-  // expenseId:{$in:[...]}}).lean()`).
   function find(filter) {
     return {
       lean: async () => {
@@ -137,8 +131,6 @@ function makeRecurringExpenseModel() {
   };
 }
 
-// A stateful, in-memory stand-in for config/Schemas.js's real ExpenseModel,
-// scoped to exactly what recurring.js calls: findOne and updateOne.
 function makeExpenseModel(seedDocs) {
   const store = new Map();
   for (const doc of seedDocs) store.set(String(doc._id), { ...doc });
@@ -217,6 +209,34 @@ const patchRecurring = (app, userId, body) =>
     .send(body);
 
 describe("PATCH /api/recurring -- idempotent desired-state operation", () => {
+  it.each([
+    { recurringDefinitionId: "schedule", expenseDescription: "Edited" },
+    { id: "a".repeat(64), expenseDescription: "Auto logged recurring expense" },
+  ])("blocks both toggles on generated expenses with %j", async (source) => {
+    const { app, RecurringExpenseModelMock, ExpenseModelMock } = loadApp([seedExpense({ ...source, isRecurring: true })]);
+    for (const isRecurring of [true, false]) {
+      const res = await patchRecurring(app, USER_ID, { expenseId: EXPENSE_ID, isRecurring });
+      expect(res.status).toBe(409);
+      expect(res.body.errorCode).toBe("RECURRING_OCCURRENCE");
+    }
+    expect(RecurringExpenseModelMock.__store.size).toBe(0);
+    expect(ExpenseModelMock.__store.get(EXPENSE_ID).isRecurring).toBe(true);
+  });
+
+  it("keeps a manual schedule manageable even when the client ID resembles an old worker key", async () => {
+    const { app, ExpenseModelMock, RecurringExpenseModelMock } = loadApp([seedExpense({ id: "a".repeat(64) })]);
+    const mark = { expenseId: EXPENSE_ID, isRecurring: true };
+    expect((await patchRecurring(app, USER_ID, mark)).status).toBe(200);
+    const { annotateRecurringState } = require("../Services/RecurringServices/recurringStateService");
+    const owner = await annotateRecurringState(USER_ID, ExpenseModelMock.__store.get(EXPENSE_ID));
+    expect(owner.isRecurring).toBe(true);
+    expect(owner).not.toHaveProperty("isRecurringOccurrence");
+    expect((await patchRecurring(app, USER_ID, mark)).status).toBe(200);
+    expect(RecurringExpenseModelMock.__store.size).toBe(1);
+    expect((await patchRecurring(app, USER_ID, { ...mark, isRecurring: false })).status).toBe(200);
+    expect(RecurringExpenseModelMock.__store.size).toBe(0);
+  });
+
   it("1. valid mark creates exactly one definition and reports success", async () => {
     const { app, RecurringExpenseModelMock, ExpenseModelMock } = loadApp([seedExpense()]);
 
@@ -251,6 +271,17 @@ describe("PATCH /api/recurring -- idempotent desired-state operation", () => {
     expect(ExpenseModelMock.__store.get(EXPENSE_ID).isRecurring).toBe(false);
   });
 
+  it("unmark during posting returns a conflict without changing the source expense", async () => {
+    const { app, RecurringExpenseModelMock, ExpenseModelMock } = loadApp([seedExpense({ isRecurring: true })]);
+    const key = `${USER_ID}:${EXPENSE_ID}`;
+    RecurringExpenseModelMock.__store.set(key, { userId: USER_ID, expenseId: EXPENSE_ID, posting: true });
+    const res = await patchRecurring(app, USER_ID, { expenseId: EXPENSE_ID, isRecurring: false });
+    expect(res.status).toBe(409);
+    expect(res.body.success).toBe(false);
+    expect(RecurringExpenseModelMock.__store.has(key)).toBe(true);
+    expect(ExpenseModelMock.__store.get(EXPENSE_ID).isRecurring).toBe(true);
+  });
+
   it("3. repeated mark is a successful idempotent replay -- no error, no duplicate definition", async () => {
     const { app, RecurringExpenseModelMock } = loadApp([seedExpense()]);
 
@@ -278,7 +309,6 @@ describe("PATCH /api/recurring -- idempotent desired-state operation", () => {
   });
 
   it("5. mark replay repairs a stale Expense.isRecurring=false left over from a prior crash", async () => {
-    // Simulates the exact confirmed defect: the definition already exists
     const { app, RecurringExpenseModelMock, ExpenseModelMock } = loadApp([seedExpense({ isRecurring: false })]);
     RecurringExpenseModelMock.__store.set(`${USER_ID}:${EXPENSE_ID}`, {
       _id: "recdef-precrash",
@@ -301,8 +331,6 @@ describe("PATCH /api/recurring -- idempotent desired-state operation", () => {
 
   it("6. unmark replay repairs a stale Expense.isRecurring=true left over from a prior crash", async () => {
     const { app, ExpenseModelMock } = loadApp([seedExpense({ isRecurring: true })]);
-    // No RecurringExpense definition exists (already durably deleted by a
-    // prior crashed request) -- the mirror is the only thing out of sync.
 
     const res = await patchRecurring(app, USER_ID, { expenseId: EXPENSE_ID, isRecurring: false });
 
@@ -323,14 +351,12 @@ describe("PATCH /api/recurring -- idempotent desired-state operation", () => {
     expect([resA.status, resB.status]).toEqual([200, 200]);
     expect(resA.body.success).toBe(true);
     expect(resB.body.success).toBe(true);
-    // Never a 400 "Already marked as recurring" -- both concurrent callers
-    // observe the same successfully-achieved desired state.
     expect(RecurringExpenseModelMock.__store.size).toBe(1);
   });
 
   it("9. existing recurring definition fields are not overwritten during a mark replay", async () => {
     const { app, RecurringExpenseModelMock } = loadApp([seedExpense()]);
-    const originalNextDueDate = new Date("2099-01-01T00:00:00.000Z"); // deliberately distinct from what the controller would compute today
+    const originalNextDueDate = new Date("2099-01-01T00:00:00.000Z");
     RecurringExpenseModelMock.__store.set(`${USER_ID}:${EXPENSE_ID}`, {
       _id: "recdef-preexisting",
       userId: USER_ID,
@@ -396,7 +422,6 @@ describe("PATCH /api/recurring -- idempotent desired-state operation", () => {
 
     const failed = await patchRecurring(app, USER_ID, { expenseId: EXPENSE_ID, isRecurring: true });
     expect(failed.status).toBe(500);
-    // The authoritative definition is already committed despite the
     expect(RecurringExpenseModelMock.__store.size).toBe(1);
     expect(ExpenseModelMock.__store.get(EXPENSE_ID).isRecurring).toBe(false);
 
@@ -425,29 +450,23 @@ describe("PATCH /api/recurring -- crash-sequence regression (confirmed defect cl
     const { app, ExpenseModelMock, RecurringExpenseModelMock } = loadApp([seedExpense()]);
     ExpenseModelMock.__setMirrorUpdateShouldThrow(true);
 
-    // 1-2. Definition commit succeeds; mirror update fails/"crashes".
     const crashed = await patchRecurring(app, USER_ID, { expenseId: EXPENSE_ID, isRecurring: true });
     expect(crashed.status).toBe(500);
     expect(RecurringExpenseModelMock.__store.size).toBe(1);
 
-    // 3. Subsequent authoritative read (what the new annotation helper
-    // exposes) reports active recurring state despite the stale mirror.
     const { annotateRecurringState } = require("../Services/RecurringServices/recurringStateService");
     const annotated = await annotateRecurringState(USER_ID, { _id: EXPENSE_ID });
     expect(annotated.isRecurring).toBe(true);
 
-    // 4-5. UI-equivalent retry (same mark request) succeeds and repairs the mirror.
     ExpenseModelMock.__setMirrorUpdateShouldThrow(false);
     const retried = await patchRecurring(app, USER_ID, { expenseId: EXPENSE_ID, isRecurring: true });
     expect(retried.status).toBe(200);
     expect(ExpenseModelMock.__store.get(EXPENSE_ID).isRecurring).toBe(true);
 
-    // 6. User can subsequently unmark.
     const unmarked = await patchRecurring(app, USER_ID, { expenseId: EXPENSE_ID, isRecurring: false });
     expect(unmarked.status).toBe(200);
     expect(RecurringExpenseModelMock.__store.size).toBe(0);
 
-    // 7. No duplicate definition was ever created across this whole sequence.
     expect(RecurringExpenseModelMock.__store.size).toBe(0);
   });
 
@@ -465,17 +484,14 @@ describe("PATCH /api/recurring -- crash-sequence regression (confirmed defect cl
     });
     ExpenseModelMock.__setMirrorUpdateShouldThrow(true);
 
-    // 1-2. Definition deletion succeeds; mirror update fails/"crashes".
     const crashed = await patchRecurring(app, USER_ID, { expenseId: EXPENSE_ID, isRecurring: false });
     expect(crashed.status).toBe(500);
     expect(RecurringExpenseModelMock.__store.size).toBe(0);
 
-    // 3. Subsequent authoritative read reports inactive state.
     const { annotateRecurringState } = require("../Services/RecurringServices/recurringStateService");
     const annotated = await annotateRecurringState(USER_ID, { _id: EXPENSE_ID });
     expect(annotated.isRecurring).toBe(false);
 
-    // 4-5. Retry succeeds and repairs the mirror.
     ExpenseModelMock.__setMirrorUpdateShouldThrow(false);
     const retried = await patchRecurring(app, USER_ID, { expenseId: EXPENSE_ID, isRecurring: false });
     expect(retried.status).toBe(200);

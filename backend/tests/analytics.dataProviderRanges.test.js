@@ -1,5 +1,8 @@
 "use strict";
 
+// These fixtures construct local Dates. Select that same app calendar for this suite.
+process.env.APP_TIME_ZONE = Intl.DateTimeFormat().resolvedOptions().timeZone;
+
 const mockFetchExpenseRaw = jest.fn().mockResolvedValue([]);
 
 jest.mock("../Controllers/GetExpenseControllers/fetchExpenses", () => ({

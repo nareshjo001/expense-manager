@@ -1,14 +1,3 @@
-// OCR-004-T04 -- Services/ReceiptServices/receiptQueryService.js.
-//
-// Exercised against a small in-memory fake Receipt model and fake
-// ExpenseModel (find/findOne/select/lean/save/markModified/deleteOne), the
-// same fast no-real-Mongo pattern tests/exportRequestService.test.js uses
-// for exportRequestService.js -- plus a fake receiptStorageAdapter (mocked
-// at its OWN path, since receiptQueryService.js requires it lazily inside
-// deleteReceipt, not at module load time -- see that function's own
-// comment on why). mongoose itself is faked too (ObjectId.isValid only),
-// matching tests/exportControllers.test.js's documented reason: the real
-// package is measurably slow to require in this sandbox.
 "use strict";
 
 const RECEIPT_MODEL_PATH = "../models/Receipt";
@@ -18,10 +7,6 @@ const STORAGE_ADAPTER_PATH = "../Services/ReceiptServices/receiptStorageAdapter"
 const USER_A = "64f1a2b3c4d5e6f7a8b9c0aa";
 const USER_B = "64f1a2b3c4d5e6f7a8b9c0bb";
 
-// Accepts a real 24-hex ObjectId OR this test file's own simple fixture
-// ids (r1, e1, req1, ...) -- but still rejects the deliberately-malformed
-// test values used below (all of which contain a hyphen/space), so the
-// "malformed id" tests below still exercise the real rejection path.
 function isValidObjectId(id) {
   const s = String(id);
   return /^[0-9a-fA-F]{24}$/.test(s) || /^[a-zA-Z][a-zA-Z0-9]*$/.test(s);
@@ -31,6 +16,7 @@ function matchesFilter(doc, filter) {
   return Object.entries(filter).every(([key, cond]) => {
     const value = doc[key];
     if (cond !== null && typeof cond === "object" && !(cond instanceof Date)) {
+      if ("$in" in cond) return cond.$in.includes(value ?? null);
       if ("$ne" in cond) {
         const target = cond.$ne;
         if (target === null) return value !== null && value !== undefined;
@@ -49,11 +35,7 @@ function leanify(raw) {
   return { ...raw };
 }
 
-// A chainable, thenable fake Mongoose Query -- supports .select()/.sort()
-// (no-ops beyond returning itself) and .lean() (switches the resolved
-// value to a plain-object copy), and is awaitable directly (resolves to
-// the live document, methods included, for the mutation call sites that
-// never call .lean()).
+// The query mock supports both chaining and await.
 function applySort(arr, sortSpec) {
   if (!sortSpec) return arr;
   const entries = Object.entries(sortSpec);
@@ -98,9 +80,6 @@ function makeQuery(resultGetter) {
   return query;
 }
 
-// A live "document" -- save/toObject/markModified are non-enumerable so a
-// `{ ...doc }` (or .lean()'s leanify) spread naturally drops them, the
-// same way a real Mongoose lean() result never carries instance methods.
 function makeReceiptDoc(data) {
   const doc = { ...data };
   Object.defineProperty(doc, "save", {
@@ -126,6 +105,17 @@ function buildReceiptStore(seedDocs = []) {
     state,
     find: jest.fn((filter = {}) => makeQuery(() => state.filter((d) => matchesFilter(d, filter)))),
     findOne: jest.fn((filter = {}) => makeQuery(() => state.find((d) => matchesFilter(d, filter)) || null)),
+    findOneAndUpdate: jest.fn((filter, update) => makeQuery(() => {
+      const doc = state.find((item) => matchesFilter(item, filter));
+      if (!doc) return null;
+      Object.assign(doc, update.$set);
+      return doc;
+    })),
+    updateMany: jest.fn(async (filter, update) => {
+      const matches = state.filter((doc) => matchesFilter(doc, filter));
+      matches.forEach((doc) => Object.assign(doc, update.$set));
+      return { acknowledged: true, modifiedCount: matches.length };
+    }),
     deleteOne: jest.fn(async (filter = {}) => {
       const idx = state.findIndex((d) => matchesFilter(d, filter));
       if (idx >= 0) state.splice(idx, 1);
@@ -291,7 +281,67 @@ describe("getReceiptImageRef", () => {
   });
 });
 
+describe("unlinkReceiptsForExpense", () => {
+  test("clears only matching links, preserves the image and permits linking again", async () => {
+    const old = { linkedExpenseId: "e1", linkedAt: new Date() };
+    const { service, receiptStore, deleteReceiptObject } = loadService({
+      receipts: [
+        receiptDoc({ ...old, _id: "r1" }), receiptDoc({ ...old, _id: "r2" }),
+        receiptDoc({ ...old, _id: "r3", userId: USER_B }),
+        receiptDoc({ ...old, _id: "r4", linkedExpenseId: "e2" }),
+      ],
+      expenses: [{ _id: "e2", userId: USER_A }],
+    });
+    await service.unlinkReceiptsForExpense({ userId: USER_A, expenseId: "e1" });
+    for (const receipt of receiptStore.state.slice(0, 2)) {
+      expect(receipt).toMatchObject({ linkedExpenseId: null, linkedAt: null, storageKey: "gridfs-file-id-1" });
+    }
+    expect(receiptStore.state[2].linkedExpenseId).toBe("e1");
+    expect(receiptStore.state[3].linkedExpenseId).toBe("e2");
+    expect(await service.listReceipts({ userId: USER_A, linked: false })).toHaveLength(2);
+    await service.linkReceiptToExpense({ userId: USER_A, receiptId: "r1", expenseId: "e2" });
+    await service.unlinkReceiptsForExpense({ userId: USER_A, expenseId: "e1" });
+    expect(receiptStore.state[0].linkedExpenseId).toBe("e2");
+    expect(receiptStore.deleteOne).not.toHaveBeenCalled();
+    expect(deleteReceiptObject).not.toHaveBeenCalled();
+  });
+});
+
 describe("linkReceiptToExpense", () => {
+  test("a link finishing after its expense was deleted cannot leave a dangling reference", async () => {
+    const { service, receiptStore, expenseStore, deleteReceiptObject } = loadService({ receipts: [receiptDoc()] });
+    expenseStore.findOne.mockImplementationOnce(() => makeQuery(() => ({ _id: "e1" })));
+    await expect(service.linkReceiptToExpense({ userId: USER_A, receiptId: "r1", expenseId: "e1" }))
+      .rejects.toMatchObject({ code: "EXPENSE_NOT_FOUND" });
+    expect(receiptStore.state[0]).toMatchObject({ linkedExpenseId: null, linkedAt: null });
+    expect(deleteReceiptObject).not.toHaveBeenCalled();
+  });
+
+  test("cleanup starting during the expense lookup prevents a stale link", async () => {
+    const { service, receiptStore, expenseStore } = loadService({ receipts: [receiptDoc()] });
+    expenseStore.findOne.mockImplementationOnce(() => makeQuery(() => {
+      receiptStore.state[0].retentionStartedAt = new Date();
+      return { _id: "e1" };
+    }));
+    await expect(service.linkReceiptToExpense({ userId: USER_A, receiptId: "r1", expenseId: "e1" }))
+      .rejects.toMatchObject({ code: "NOT_FOUND" });
+    expect(receiptStore.state[0].linkedExpenseId).toBeNull();
+  });
+
+  test("receipts pending a cleanup retry cannot be offered for linking", async () => {
+    const { service } = loadService({
+      receipts: [receiptDoc({ retentionStartedAt: new Date() })],
+      expenses: [{ _id: "e1", userId: USER_A }],
+    });
+    await expect(service.listReceipts({ userId: USER_A })).resolves.toEqual([]);
+    await expect(service.getReceiptDetail({ userId: USER_A, receiptId: "r1" }))
+      .rejects.toMatchObject({ code: "NOT_FOUND" });
+    await expect(service.getReceiptImageRef({ userId: USER_A, receiptId: "r1" }))
+      .rejects.toMatchObject({ code: "NOT_FOUND" });
+    await expect(service.linkReceiptToExpense({ userId: USER_A, receiptId: "r1", expenseId: "e1" }))
+      .rejects.toMatchObject({ code: "NOT_FOUND" });
+  });
+
   test("links a receipt to the caller's own expense", async () => {
     const { service, receiptStore } = loadService({
       receipts: [receiptDoc({ _id: "r1", userId: USER_A, linkedExpenseId: null, linkedAt: null })],
@@ -302,7 +352,7 @@ describe("linkReceiptToExpense", () => {
 
     expect(result.linkedExpenseId).toBe("e1");
     expect(result.linkedAt).toBeInstanceOf(Date);
-    expect(receiptStore.state[0].save).toHaveBeenCalledTimes(1);
+    expect(receiptStore.state[0].linkedExpenseId).toBe("e1");
   });
 
   test("throws EXPENSE_NOT_FOUND when the expense does not belong to the caller", async () => {
@@ -418,7 +468,6 @@ describe("markReceiptReviewed", () => {
     expect(result.extractedFields.expenseName).toBe("Corrected Cafe");
     expect(result.extractedFields.expenseAmount).toBe(15.75);
     expect(result.extractedFields.expenseDate).toBe("2026-01-11");
-    // OCR's own record of what it originally produced must survive.
     expect(result.extractedFields.overallConfidence).toBe(0.4);
     expect(result.extractedFields.fieldConfidence).toEqual({ expenseAmount: 0.4 });
     expect(result.extractedFields.reviewReasons).toEqual(["LOW_AMOUNT_CONFIDENCE"]);

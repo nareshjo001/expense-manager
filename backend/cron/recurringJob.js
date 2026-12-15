@@ -1,4 +1,5 @@
 const crypto = require('crypto');
+const { roundMoney } = require('../utils/money');
 const cron = require('node-cron');
 
 const { RecurringExpenseModel } = require('../models/RecurringExpense');
@@ -8,11 +9,7 @@ const Notification = require("../models/Notification");
 const { sendPush } = require('../Services/push.service');
 const { clearUserExpenseCache } = require('../utils/expenseCache');
 const { normalizeCategory, UNCATEGORIZED } = require('../utils/categoryNormalization');
-// Remediation follow-up -- durable report/cache synchronization across a
-const { reserve, synchronizeAfterMutation } = require('../Services/syncRecoveryService');
-// REC-001 -- job-level lease so only one server instance runs this body at
-// a time; the expense insert's own occurrence-ID uniqueness constraint
-// remains the actual financial-correctness backstop either way.
+const { reserve, abandon, synchronizeAfterMutation } = require('../Services/syncRecoveryService');
 const { runWithLease } = require('../utils/jobLease');
 const { calendarDateInZone, resolveTimeZone } = require('../Services/RecurringServices/upcomingProjection');
 
@@ -20,12 +17,6 @@ const JOB_NAME = "recurringJob";
 const LEASE_TTL_MS = 10 * 60 * 1000;
 
 cron.schedule("30 20 * * *", async () => {
-   // REC-001-T03 -- the only job that opts into failing open when Redis is
-   // unreachable. That is safe HERE and nowhere else: every occurrence this
-   // job creates carries a unique occurrence ID with a uniqueness constraint
-   // behind it, so a duplicate concurrent run loses the race on insert
-   // rather than producing a duplicate expense. The lease is an efficiency
-   // measure for this job, not its correctness guarantee.
    await runWithLease(JOB_NAME, LEASE_TTL_MS, runRecurringJob, { failOpen: true });
 });
 
@@ -35,56 +26,38 @@ async function runRecurringJob() {
 
       console.log("Recurring cron running at:", new Date());
 
-      // Get current time
       const now = new Date();
 
-      // PRV-001-T05 (ADR-0007 Tier A) -- "stop jobs first": a user with a
-      // pending account deletion must not have new recurring expenses
-      // logged for them, even during the 14-day grace period -- Tier A is
-      // meant to freeze the account's forward-going state immediately, not
-      // just its historical data at purge time. Queried fresh every cycle
-      // (not cached) so a pending set that changes between runs -- a fresh
-      // deletion request, or a cancellation -- is always current, which is
-      // simpler and safer than keeping a second signal in sync.
+      // Skip users awaiting deletion.
       const pendingDeletionUsers = await UserModel.find({ deletionRequestedAt: { $ne: null } })
          .select('_id')
          .lean();
       const pendingDeletionUserIds = new Set(pendingDeletionUsers.map((u) => String(u._id)));
 
-      // Find all recurring expenses whose due date has passed. REC-002-T03 --
-      // 'paused'/'ended' definitions are excluded up front: a paused
-      // definition must not advance or log anything while paused, and an
-      // ended one is terminal, so neither belongs in this query at all
-      // (as opposed to being fetched and then skipped per-item).
       const dueExpensesRaw = await RecurringExpenseModel.find({
          nextDueDate: { $lte: now },
          status: 'active'
       }).lean();
       const dueExpenses = dueExpensesRaw.filter((r) => !pendingDeletionUserIds.has(String(r.userId)));
 
-      // If no due expenses, exit early
       if (!dueExpenses.length) return;
 
-      // Process each due recurring expense
       for (const recurring of dueExpenses) {
 
          const originalNextDue = recurring.nextDueDate;
+         // Only user edits bump the schedule version.
+         const dueFilter = {
+            _id: recurring._id,
+            userId: recurring.userId,
+            status: 'active',
+            nextDueDate: originalNextDue,
+            scheduleVersion: recurring.scheduleVersion ?? null,
+            posting: { $ne: true }
+         };
 
-         // REC-002-T03/T06 -- an optional endDate means this occurrence must
-         // not be created: the schedule has reached its planned end.
-         // Auto-transition to 'ended' instead (mirrors user-initiated end,
-         // see recurringLifecycleService.endDefinition) and notify the user,
-         // then move on without logging anything for this cycle.
-         // scheduleVersion is deliberately NOT incremented here -- same
-         // philosophy as this job's routine nextDueDate/lastLoggedDate
-         // advancement (see RecurringExpense.js's own comment on that
-         // field): every lifecycle mutation already re-checks `status`
-         // before trusting scheduleVersion, so a stale client is still
-         // caught correctly without this job participating in the CAS
-         // protocol.
          if (recurring.endDate && originalNextDue > recurring.endDate) {
             const endedResult = await RecurringExpenseModel.findOneAndUpdate(
-               { _id: recurring._id, status: 'active' },
+               dueFilter,
                { $set: { status: 'ended', endedAt: new Date() } }
             );
 
@@ -103,14 +76,6 @@ async function runRecurringJob() {
                   { type: endedNotification.type }
                );
 
-               // NOT-003-T03/T04 -- a preference-disabled type or an active
-               // quiet-hours window comes back `suppressed`, never `failed`.
-               // Recording it as "failed" would queue it into
-               // retryPush.js's retry loop, which would just re-suppress it
-               // (or, worse, could burn through the retry-count ceiling
-               // entirely during a long quiet-hours window before it ever
-               // ends -- see push.service.js's own note on this). Suppressed
-               // is a terminal, non-retried state: the user asked for this.
                await Notification.updateOne(
                   { _id: endedNotification._id },
                   endedPushResult.success
@@ -128,7 +93,6 @@ async function runRecurringJob() {
             continue;
          }
 
-         // Advance the due date to the first of next month.
          const newNextDue = new Date(Date.UTC(
             originalNextDue.getUTCFullYear(),
             originalNextDue.getUTCMonth() + 1,
@@ -136,18 +100,12 @@ async function runRecurringJob() {
             0, 0, 0
          ));
 
-         // Check if this occurrence was skipped by the user for this month.
          const timeZone = resolveTimeZone(process.env.APP_TIME_ZONE);
          const dueCalendarDate = calendarDateInZone(new Date(originalNextDue), timeZone);
 
          if (Array.isArray(recurring.skippedDates) && recurring.skippedDates.includes(dueCalendarDate)) {
-            // Occurrence is skipped: advance nextDueDate and clean up the date from skippedDates
-            // without creating an Expense document or sending notifications.
             await RecurringExpenseModel.findOneAndUpdate(
-               {
-                  _id: recurring._id,
-                  nextDueDate: originalNextDue
-               },
+               dueFilter,
                {
                   $set: {
                      lastLoggedDate: new Date(),
@@ -161,26 +119,41 @@ async function runRecurringJob() {
             continue;
          }
 
-         // Remediation Workstream D -- deterministic occurrence identity,
          const occurrenceId = crypto
             .createHash("sha256")
             .update(`${recurring._id}:${originalNextDue.toISOString()}`)
             .digest("hex");
 
-         // Category Normalization -- this path constructs a brand-new
          const normalizedRecurringCategory = normalizeCategory(recurring.expenseCategory) || UNCATEGORIZED;
 
-         // Crash-gap closure, part 2 (report/cache synchronization) -- the
          const occurrenceExpenseDate = new Date();
 
-         // Durable, pre-write evidence (Tier-2 reservation on PendingSync,
          const reserved = await reserve({
             userId: recurring.userId,
             budgetDates: [occurrenceExpenseDate],
             reserveReport: true,
          });
 
-         // Remediation Workstream D -- insert BEFORE advancing nextDueDate.
+         // Serialize posting with lifecycle changes on the same schedule.
+         let claimed;
+         try {
+            claimed = await RecurringExpenseModel.findOneAndUpdate(
+               recurring.posting ? { ...dueFilter, posting: true } : dueFilter,
+               { $set: { posting: true } }
+            );
+         } catch {
+            // The claim may have succeeded even if the reply was lost.
+            console.error("Recurring cron: could not confirm schedule claim.");
+         }
+         if (!claimed) {
+            await abandon({
+               userId: recurring.userId,
+               budgetTokens: reserved.budgetReservations.map((r) => r.token),
+               reportToken: reserved.reportReservation && reserved.reportReservation.token,
+            });
+            continue;
+         }
+
          let expense = null;
          let wasNewInsert = false;
          try {
@@ -189,32 +162,31 @@ async function runRecurringJob() {
                id: occurrenceId,
                expenseName: recurring.expenseName,
                expenseCategory: normalizedRecurringCategory,
-               expenseAmount: recurring.expenseAmount,
+               expenseAmount: roundMoney(recurring.expenseAmount),
                expenseDate: occurrenceExpenseDate,
                expenseDescription: "Auto logged recurring expense",
-               isRecurring: true
+               isRecurring: true,
+               recurringDefinitionId: recurring._id
             });
             wasNewInsert = true;
          } catch (createErr) {
             if (createErr && createErr.code === 11000) {
-               // This exact occurrence was already inserted (by this
                expense = await ExpenseModel.findOne({ userId: recurring.userId, id: occurrenceId }).lean();
-               wasNewInsert = false;
+               if (!expense) {
+                  console.error("Recurring cron: duplicate occurrence could not be confirmed.");
+                  continue;
+               }
             } else {
-               // A genuine, non-dedupe insert failure is AMBIGUOUS -- it
                console.error("Recurring cron: expense insert failed.");
                continue;
             }
          }
 
-         // Claim/advance the schedule only now that the occurrence is
          await RecurringExpenseModel.findOneAndUpdate(
-            {
-               _id: recurring._id,
-               nextDueDate: originalNextDue
-            },
+            { ...dueFilter, posting: true },
             {
                $set: {
+                  posting: false,
                   lastLoggedDate: new Date(),
                   nextDueDate: newNextDue
                }
@@ -222,7 +194,6 @@ async function runRecurringJob() {
          );
 
          if (!wasNewInsert) {
-            // Confirmed duplicate/replay -- schedule reconciled above if it
             const derivedData = await synchronizeAfterMutation({
                userId: recurring.userId,
                budgetDates: [occurrenceExpenseDate],
@@ -238,10 +209,8 @@ async function runRecurringJob() {
             continue;
          }
 
-         // Cache clearing is a pure optimization (utils/expenseCache.js's own
          await clearUserExpenseCache(recurring.userId);
 
-         // Recalculate the budget and refresh the report using the SAME
          const derivedData = await synchronizeAfterMutation({
             userId: recurring.userId,
             budgetDates: [expense.expenseDate],
@@ -249,11 +218,9 @@ async function runRecurringJob() {
             reportToken: reserved.reportReservation && reserved.reportReservation.token,
          });
          if (derivedData.recoveryPending) {
-            // Not a failure of THIS request -- the expense is already
             console.error("Recurring cron: report/budget synchronization remains pending.");
          }
 
-         // Create notification (DB FIRST)
          const notification = await Notification.create({
             userId: recurring.userId,
             title: "Recurring Expense Added 💸",
@@ -262,7 +229,6 @@ async function runRecurringJob() {
             relatedId: expense._id
          });
 
-         // Attempt to send push notification
          const pushResult = await sendPush(
             recurring.userId.toString(),
             notification.title,
@@ -270,7 +236,6 @@ async function runRecurringJob() {
             { type: notification.type }
          );
 
-         // If push successful, mark notification as sent
          if (pushResult.success) {
             await Notification.updateOne(
                { _id: notification._id },
@@ -280,23 +245,18 @@ async function runRecurringJob() {
             );
 
          } else if (pushResult.suppressed) {
-            // NOT-003-T03/T04 -- preference-disabled type or quiet hours.
-            // Terminal, not retried -- see the matching comment on the
-            // ended-notification path above for why "failed" would be wrong
-            // here.
             await Notification.updateOne(
                { _id: notification._id },
                { pushStatus: "suppressed" }
             );
 
          } else {
-            // If push failed, mark as failed and schedule retry
             await Notification.updateOne(
                { _id: notification._id },
                {
                   pushStatus: "failed",
                   retryCount: 1,
-                  nextRetryAt: new Date(Date.now() + 5 * 60 * 1000) // retry in 5 mins
+                  nextRetryAt: new Date(Date.now() + 5 * 60 * 1000)
                }
             );
          }
@@ -304,7 +264,6 @@ async function runRecurringJob() {
          console.log("Processed recurring expense.");
       }
    } catch {
-      // Handle any unexpected errors
       console.error("Recurring cron failed.");
    }
 

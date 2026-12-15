@@ -1,10 +1,3 @@
-// PRV-001-T03 (ADR-0007) -- re-authenticated deletion request/cancel/status
-// controller. Follows the exact controller-unit-test pattern already
-// established in tests/auth.recoverySecurity.test.js (jest.doMock on
-// Schemas/password.service, require the controller fresh per test, call it
-// directly with a fake req/res) rather than a full supertest app, since
-// that is the pattern this codebase already uses for AuthControllers.
-
 const makeReq = (body, userId = "user-1") => ({
   body,
   userId,
@@ -31,10 +24,6 @@ afterEach(() => {
   jest.resetModules();
 });
 
-// A minimal chainable query mock: supports both `await
-// UserModel.findById(id)` directly (requestDeletion) and
-// `UserModel.findById(id).select(...).lean()` (getDeletionStatus), both
-// resolving to the same `user`.
 const makeUserQuery = (user) => {
   const query = {
     select: jest.fn(() => query),
@@ -50,11 +39,6 @@ const loadController = ({ user, passwordMatches, findOneAndUpdateResult }) => {
     findOneAndUpdate: jest.fn(async () => findOneAndUpdateResult),
   };
   const comparePasswordOrDummy = jest.fn(async () => passwordMatches);
-  // PRV-001-T05 -- Tier A's own behaviour (session revocation, device-token
-  // deletion, cache clear) is covered directly by
-  // accountDeletionTierASteps.test.js; here it is mocked so this suite
-  // stays focused on requestDeletion's OWN logic (and so it never touches
-  // a real, unconnected Mongoose model via the real session.service.js).
   const runTierAImmediate = jest.fn(async () => {});
   jest.doMock("../config/Schemas", () => ({ UserModel }));
   jest.doMock("../Services/AuthServices/password.service", () => ({ comparePasswordOrDummy }));
@@ -112,8 +96,6 @@ describe("PRV-001-T03 requestDeletion", () => {
     expect(body.success).toBe(true);
     expect(body.scheduledPurgeAt).toEqual(updated.deletionScheduledPurgeAt);
 
-    // The guard in the update filter must match the guard already checked
-    // on the pre-read -- both null-check the same field, not just one.
     const [filter, update] = UserModel.findOneAndUpdate.mock.calls[0];
     expect(filter).toEqual({ _id: "user-1", deletionRequestedAt: null });
     expect(update.$set.deletionRequestedAt).toBeInstanceOf(Date);
@@ -121,8 +103,6 @@ describe("PRV-001-T03 requestDeletion", () => {
       14 * 24 * 60 * 60 * 1000
     );
 
-    // PRV-001-T05 -- Tier A fires once the write has succeeded, scoped to
-    // the just-updated user's id.
     expect(runTierAImmediate).toHaveBeenCalledWith("user-1");
   });
 
@@ -138,15 +118,11 @@ describe("PRV-001-T03 requestDeletion", () => {
 
     expect(res.status).toHaveBeenCalledWith(409);
     expect(responseBody(res).code).toBe("DELETION_ALREADY_PENDING");
-    // Never even attempted the write once the pre-read already showed pending.
     expect(UserModel.findOneAndUpdate).not.toHaveBeenCalled();
   });
 
   test("rejects with 409 when a concurrent request wins the race (findOneAndUpdate guard misses)", async () => {
-    // Pre-read shows no pending deletion, but the guarded update returns
-    // null because a concurrent request already set it between the read
-    // and this write -- the atomic guard, not the pre-read, is what must
-    // prevent a double-schedule.
+    // Simulate another request winning after the pre-read.
     const { requestDeletion } = loadController({
       user: { _id: "user-1", email: "known@example.com", password: "hash", deletionRequestedAt: null },
       passwordMatches: true,
@@ -200,6 +176,8 @@ describe("PRV-001-T03 cancelDeletion", () => {
     expect(UserModel.findOneAndUpdate.mock.calls[0][0]).toEqual({
       _id: "user-1",
       deletionRequestedAt: { $ne: null },
+      deletionScheduledPurgeAt: { $gt: expect.any(Date) },
+      deletionPurgeStartedAt: null,
     });
   });
 

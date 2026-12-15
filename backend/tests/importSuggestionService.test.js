@@ -1,10 +1,3 @@
-// IMP-001 -- Services/ImportServices/importSuggestionService.js.
-//
-// Same fast in-memory-fake-model pattern
-// tests/duplicateCandidateService.test.js uses for Receipt: no real
-// Mongoose, a chainable/thenable fake Query (find/lean), and
-// config/Schemas mocked directly so the real mongoose Schema constructor
-// is never touched.
 "use strict";
 
 const SCHEMAS_PATH = "../config/Schemas";
@@ -111,6 +104,19 @@ afterEach(() => {
 });
 
 describe("enrichRowsWithSuggestions", () => {
+  test("matches the exported local day and excludes the adjacent UTC date", async () => {
+    jest.doMock("../sia/config", () => ({ appTimeZone: "Asia/Kolkata" }));
+    const { service } = loadService({
+      expenses: [expenseDoc({ expenseDate: new Date("2026-12-31T18:31:00Z") })],
+    });
+    const results = await service.enrichRowsWithSuggestions({
+      userId: USER_A,
+      mappedRows: ["2026-12-31", "2027-01-01"].map(expenseDate => row({ expenseDate })),
+    });
+    expect(results.map(r => r.duplicateCandidateExpenseId)).toEqual([null, "e1"]);
+    jest.dontMock("../sia/config");
+  });
+
   test("returns [] for an empty mappedRows array without querying anything", async () => {
     const { service, expenseStore, ruleStore } = loadService({});
     const results = await service.enrichRowsWithSuggestions({ userId: USER_A, mappedRows: [] });
@@ -158,8 +164,6 @@ describe("enrichRowsWithSuggestions", () => {
     });
 
     expect(results).toEqual([{ duplicateCandidateExpenseId: null, suggestedCategory: null }]);
-    // The whole batch has no OTHER eligible row either, so no DB work
-    // should have been attempted at all.
     expect(expenseStore.find).not.toHaveBeenCalled();
     expect(ruleStore.find).not.toHaveBeenCalled();
   });

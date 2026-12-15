@@ -1,11 +1,10 @@
+const { calendarParts, dayLabel } = require("../utils/appCalendar");
 const reportCache = require('../cache/reportCache');
 const { generateReport } = require("../analytics/reportGenerator");
 const FinancialReport = require("../models/Report");
 const { isCurrentReport } = require("../analytics/reportContractVersion");
-// Phase C.4 requirement #2 -- getReport() reads models/PendingSync.js
 const PendingSync = require("../models/PendingSync");
 
-// Persists the freshly generated report through the existing upsert
 const persistAndCache = async (userId, generatedReport, options = {}) => {
   const { fenceRevision } = options;
   const isFenced = fenceRevision !== undefined && fenceRevision !== null;
@@ -20,7 +19,6 @@ const persistAndCache = async (userId, generatedReport, options = {}) => {
       }
     : { user: userId };
 
-  // Phase C.3 -- built as a `$set` UPDATE, never a full-document
   const setFields = {
     user: userId,
     ...generatedReport,
@@ -28,10 +26,8 @@ const persistAndCache = async (userId, generatedReport, options = {}) => {
   if (isFenced) {
     setFields.syncRevision = fenceRevision;
   }
-  // Remove the retired report branch from already-persisted documents as
   const update = { $set: setFields };
 
-  // Phase C.2 correction -- this conditional write is NEVER allowed to
   const savedReport = await FinancialReport.findOneAndUpdate(filter, update, {
     new: true,
     upsert: false,
@@ -39,12 +35,10 @@ const persistAndCache = async (userId, generatedReport, options = {}) => {
   }).lean();
 
   if (savedReport) {
-    // Phase C.3 -- pass the SAME revision that just fenced the Mongo write
     await reportCache.set(userId, savedReport, isFenced ? fenceRevision : null);
     return savedReport;
   }
 
-  // No document matched the (possibly fenced) filter -- distinguish "a
   const existing = await FinancialReport.findOne({ user: userId }).lean();
   if (existing) {
     const skipped = { skipped: true, reason: 'superseded' };
@@ -54,13 +48,10 @@ const persistAndCache = async (userId, generatedReport, options = {}) => {
     return skipped;
   }
 
-  // Genuinely the first report ever generated for this user. See
   return createFirstReport(userId, setFields, fenceRevision, isFenced);
 };
 
-// Phase C.3 requirement #3 -- atomic, race-safe first-report creation.
 async function createFirstReport(userId, setFields, fenceRevision, isFenced) {
-  // Phase C.3 correction -- this FIRST attempt uses the SAME (possibly
   const filter = isFenced
     ? {
         user: userId,
@@ -84,7 +75,6 @@ async function createFirstReport(userId, setFields, fenceRevision, isFenced) {
       throw err;
     }
 
-    // Either a genuinely concurrent first-ever creation won the raw
     const retried = await FinancialReport.findOneAndUpdate(
       filter,
       { $set: setFields, $unset: { risk: "" } },
@@ -96,18 +86,30 @@ async function createFirstReport(userId, setFields, fenceRevision, isFenced) {
       return retried;
     }
 
-    // This attempt's own fenceRevision lost to whichever concurrent writer
     return { skipped: true, reason: 'superseded' };
   }
 }
 
-// Phase C.4 requirement #2 -- getReport() must not be able to serve a
+// Use the same calendar as the analytics context.
+function isReportForToday(report, today) {
+  if (!isCurrentReport(report)) return false;
+  const { reportPeriod, generatedAt } = report.metadata;
+  const { year, month } = calendarParts(today);
+  if (reportPeriod?.year !== year || reportPeriod.month !== month) {
+    return false;
+  }
+  if (typeof generatedAt !== "string") return false;
+  const generated = new Date(generatedAt);
+  return Number.isFinite(generated.getTime()) && generated.toISOString() === generatedAt &&
+    dayLabel(generated) === dayLabel(today);
+}
+
 const getReport = async (userId) => {
+  const today = new Date();
   const pendingSync = await PendingSync.findOne({ user: userId }).lean();
   const reportPending = Boolean(pendingSync && pendingSync.reportPending);
   const minAcceptableRevision = pendingSync ? pendingSync.revision : null;
 
-  // A cached/stored revision is fresh enough only when there is no known
   const isFreshEnough = (candidateRevision) => {
     if (reportPending) return false;
     if (minAcceptableRevision === null || minAcceptableRevision === undefined) return true;
@@ -121,41 +123,46 @@ const getReport = async (userId) => {
   const cachedEnvelope = await reportCache.getWithRevision(userId);
 
   if (cachedEnvelope) {
-    if (isFreshEnough(cachedEnvelope.revision) && isCurrentReport(cachedEnvelope.payload)) {
+    if (isFreshEnough(cachedEnvelope.revision) && isReportForToday(cachedEnvelope.payload, today)) {
       console.log("Redis HIT");
       return cachedEnvelope.payload;
     }
-    // Either a legacy cached report (stale by CONTRACT, not content -- see
     console.log(
       reportPending
         ? "Redis HIT (report recovery pending, bypassing cache)"
-        : "Redis HIT (stale cached revision or contract version, regenerating)"
+        : "Redis HIT (stale revision, contract or date, checking storage)"
     );
   } else {
     console.log("Redis MISS");
   }
 
-  let report = await FinancialReport.findOne({ user: userId }).lean();
+  const report = await FinancialReport.findOne({ user: userId }).lean();
 
   if (report) {
-    if (isFreshEnough(report.syncRevision) && isCurrentReport(report)) {
+    if (isFreshEnough(report.syncRevision) && isReportForToday(report, today)) {
       await reportCache.set(userId, report, report.syncRevision ?? null);
       return report;
     }
-    // A legacy persisted document, OR the stored document's own revision
     console.log(
       reportPending
         ? "Stored report has a pending recovery marker, regenerating"
-        : "Stored report has a stale contract version or revision, regenerating"
+        : "Stored report has a stale contract, revision or date, regenerating"
     );
   }
 
   const generatedReport = await generateReport(userId);
 
+  // Calendar and contract refreshes keep the current data revision.
+  if (Number.isFinite(report?.syncRevision) && isFreshEnough(report.syncRevision)) {
+    const saved = await persistAndCache(userId, generatedReport, { fenceRevision: report.syncRevision });
+    if (!saved.skipped) return saved;
+    const newer = await FinancialReport.findOne({ user: userId }).lean();
+    if (newer?.syncRevision > report.syncRevision && isReportForToday(newer, today)) return newer;
+    throw new Error("Report changed while refreshing analytics");
+  }
   return persistAndCache(userId, generatedReport);
 };
 
-// Regenerate and cache the user's financial report.
 const refreshReport = async (userId, options = {}) => {
   const { fenceRevision } = options;
 

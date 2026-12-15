@@ -1,10 +1,10 @@
-const { parseISO, getYear, getMonth } = require('date-fns');
 const { MONTH_NAMES: monthNames } = require('./chartConstants');
 const { fetchExpense } = require('../../Controllers/GetExpenseControllers/fetchExpenses');
 const { groupByCategoryHelper, bucketByWeek } = require('../HelperServices/getexpense.service');
 const { BudgetModel, ExpenseModel } = require('../../config/Schemas');
-const { resolveYearRange, resolveMonthRange, resolveMultiYearRange } = require('./chartRangeResolver');
+const { calendarParts, resolveYearRange, resolveMonthRange, resolveMultiYearRange } = require('./chartRangeResolver');
 const syncRecoveryService = require('../syncRecoveryService');
+const { toMinorUnits, toRupees } = require('../../utils/money');
 const { sumByField } = require('../../utils/aggregationHelpers');
 
 // Group expenses by year
@@ -12,8 +12,7 @@ const groupByYear = (expenses = []) => {
     const yearlyExpenses = {};
 
     expenses.forEach((expense) => {
-        const date = parseISO(expense.expenseDate.toISOString());
-        const year = getYear(date);
+        const { year } = calendarParts(expense.expenseDate);
 
         if(!yearlyExpenses[year]) yearlyExpenses[year] = [];
         yearlyExpenses[year].push(expense);
@@ -32,13 +31,13 @@ const monthlyTotals = (expenses = []) => {
     const monthlyTotals = Array(12).fill(0);
 
     expenses.forEach((expense) => {
-        const monthIndex = getMonth(expense.expenseDate);
-        monthlyTotals[monthIndex] += Number(expense.expenseAmount);
+        const monthIndex = calendarParts(expense.expenseDate).month - 1;
+        monthlyTotals[monthIndex] += toMinorUnits(Number(expense.expenseAmount));
     });
 
     const result = monthNames.map((month, index) => ({
         month,
-        total: monthlyTotals[index],
+        total: toRupees(monthlyTotals[index]),
     })).filter(item => item.total > 0);
 
     return result;
@@ -142,14 +141,17 @@ const getMultiYearLineChart = async (userId, years) => {
     });
 
     expenses.forEach((expense) => {
-        const date = expense.expenseDate;
-        const year = getYear(date);
-        const monthIndex = getMonth(date);
+        const { year, month } = calendarParts(expense.expenseDate);
+        const monthIndex = month - 1;
 
         if (years.includes(year)) {
-            grid[monthIndex][year] += Number(expense.expenseAmount);
+            grid[monthIndex][year] += toMinorUnits(Number(expense.expenseAmount));
         }
     });
+
+    for (const row of grid) {
+        for (const year of new Set(years)) row[year] = toRupees(row[year]);
+    }
 
     return grid.filter((m) =>
         Object.values(m).some((val) => typeof val === 'number' && val > 0)

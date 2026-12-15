@@ -1,13 +1,10 @@
 "use strict";
 
-// T03/T05 (ADR-0007) -- re-authenticated account-deletion request, cancellation, and status lookup, plus Tier A's immediate side effects.
-
 const { UserModel } = require("../../config/Schemas");
 const { comparePasswordOrDummy } = require("../../Services/AuthServices/password.service");
 const { emitAuthAuditEvent } = require("../../Services/AuthServices/security.service");
 const { runTierAImmediate } = require("../../Services/PrivacyServices/accountDeletionTierASteps");
 
-// ADR-0007's approved default.
 const DELETION_GRACE_PERIOD_MS = 14 * 24 * 60 * 60 * 1000;
 
 const DELETION_ALREADY_PENDING_RESPONSE = Object.freeze({
@@ -33,7 +30,6 @@ const requestDeletion = async (req, res) => {
     const { password } = req.body;
     const user = await UserModel.findById(req.userId);
 
-    // Js already uses for its own password compare.
     const isMatch = await comparePasswordOrDummy(password, user?.password);
 
     if (!user || !isMatch) {
@@ -61,7 +57,6 @@ const requestDeletion = async (req, res) => {
     const requestedAt = new Date();
     const scheduledPurgeAt = new Date(requestedAt.getTime() + DELETION_GRACE_PERIOD_MS);
 
-    // Js's guarded findOneAndUpdate already relies on).
     const updated = await UserModel.findOneAndUpdate(
       { _id: user._id, deletionRequestedAt: null },
       { $set: { deletionRequestedAt: requestedAt, deletionScheduledPurgeAt: scheduledPurgeAt } },
@@ -81,7 +76,7 @@ const requestDeletion = async (req, res) => {
 
     emitAuthAuditEvent({ event: "account_deletion_requested", outcome: "success", req, email: user.email });
 
-    // ADR-0007 Tier A -- "the moment a re-authenticated deletion request is accepted".
+    // Revoke active sessions once deletion is scheduled.
     await runTierAImmediate(updated._id);
 
     return res.status(200).json({
@@ -96,16 +91,29 @@ const requestDeletion = async (req, res) => {
   }
 };
 
-// ADR-0007 "Cancellation" -- reuses ordinary authenticated access (no new out-of-band mechanism); clears the pending markers.
 const cancelDeletion = async (req, res) => {
   try {
     const updated = await UserModel.findOneAndUpdate(
-      { _id: req.userId, deletionRequestedAt: { $ne: null } },
+      {
+        _id: req.userId,
+        deletionRequestedAt: { $ne: null },
+        deletionScheduledPurgeAt: { $gt: new Date() },
+        deletionPurgeStartedAt: null,
+      },
       { $set: { deletionRequestedAt: null, deletionScheduledPurgeAt: null } },
       { new: true }
     );
 
     if (!updated) {
+      // Only the conditional write can cancel a pending deletion.
+      const current = await UserModel.findById(req.userId).select("deletionRequestedAt").lean();
+      if (current?.deletionRequestedAt) {
+        return res.status(409).json({
+          success: false,
+          code: "DELETION_WINDOW_CLOSED",
+          message: "The cancellation period has ended. Account deletion can no longer be cancelled.",
+        });
+      }
       return res.status(409).json(NO_DELETION_PENDING_RESPONSE);
     }
 

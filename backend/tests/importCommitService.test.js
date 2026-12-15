@@ -1,14 +1,3 @@
-// IMP-001-T06 -- Services/ImportServices/importCommitService.js.
-//
-// Same fast in-memory-fake-model pattern
-// tests/duplicateCandidateService.test.js uses -- no real Mongoose, a
-// small in-memory store standing in for ImportSession's
-// findOneAndUpdate/findOne (so the previewing->committing CAS is
-// exercised for real, against real mutable shared state, not just
-// asserted-by-inspection), and a minimal ExpenseModel constructor mock
-// (new ExpenseModel(doc) + a shared prototype.save + a static findOne)
-// mirroring the one tests/expense.mutationReliability.test.js already
-// uses for the same model.
 "use strict";
 
 const SESSION_MODEL_PATH = "../models/ImportSession";
@@ -31,8 +20,13 @@ function buildImportSessionStore(sessions = []) {
   const findOneAndUpdate = jest.fn(async (filter, update) => {
     const doc = store.find((d) => matchesFilter(d, filter));
     if (!doc) return null;
-    if (update.$set) Object.assign(doc, update.$set);
-    return doc;
+    for (const [path, value] of Object.entries(update.$set || {})) {
+      const keys = path.split(".");
+      const field = keys.pop();
+      const target = keys.reduce((current, key) => current[key], doc);
+      target[field] = value;
+    }
+    return { ...doc, rows: doc.rows.map((row) => ({ ...row, mapped: { ...row.mapped } })) };
   });
   const findOne = jest.fn(async (filter) => {
     const doc = store.find((d) => matchesFilter(d, filter));
@@ -50,7 +44,7 @@ function makeSession({
   committedCount = 0,
   skippedCount = 0,
 } = {}) {
-  return {
+  const persisted = {
     _id: id,
     userId,
     status,
@@ -59,9 +53,12 @@ function makeSession({
     skippedCount,
     rows,
     save: jest.fn(async function save() {
+      if (this.$where && !matchesFilter(persisted, this.$where)) throw new Error("session changed");
+      Object.assign(persisted, this);
       return this;
     }),
   };
+  return persisted;
 }
 
 function makeRow({
@@ -84,10 +81,6 @@ function makeRow({
   };
 }
 
-// Default: strings normalize to their own trimmed value, empty/non-string
-// normalize to null -- enough to exercise the real normalizeCategory
-// contract (reject blank/invalid) without depending on its full alias
-// table.
 function defaultNormalizeCategoryImpl(raw) {
   if (typeof raw !== "string") return null;
   const trimmed = raw.trim();
@@ -180,6 +173,175 @@ afterEach(() => {
 });
 
 describe("commitImportSession", () => {
+  const request = { userId: USER_ID, sessionId: SESSION_ID };
+
+  test("a failed reservation releases the preview for immediate retry without sync or expense writes", async () => {
+    const session = makeSession({ rows: [makeRow({ rowIndex: 0 })] });
+    const { service, mocks, expenseMockBundle } = loadService({ sessions: [session] });
+    const failure = new Error("reservation unavailable");
+    mocks.reserve.mockRejectedValueOnce(failure);
+
+    await expect(service.commitImportSession(request)).rejects.toBe(failure);
+    expect(expenseMockBundle.saveMock).not.toHaveBeenCalled();
+    expect(mocks.abandon).not.toHaveBeenCalled();
+    expect(mocks.synchronizeAfterMutation).not.toHaveBeenCalled();
+    expect(mocks.clearUserExpenseCache).not.toHaveBeenCalled();
+    await expect(service.commitImportSession(request)).resolves.toMatchObject({
+      status: "committed", committedCount: 1, skippedCount: 0,
+    });
+    expect(expenseMockBundle.store).toHaveLength(1);
+    expect(mocks.synchronizeAfterMutation).toHaveBeenCalledTimes(1);
+  });
+
+  test("a failed all-skipped save can be retried with no false counts or extra cleanup", async () => {
+    const session = makeSession({ rows: [makeRow({ rowIndex: 0, decision: "skip" })] });
+    const { service, mocks, expenseMockBundle } = loadService({ sessions: [session] });
+    const failure = new Error("session save failed");
+    session.save.mockRejectedValueOnce(failure);
+
+    await expect(service.commitImportSession(request)).rejects.toBe(failure);
+    expect(session).toMatchObject({ status: "previewing", committedAt: null, skippedCount: 0 });
+    expect(mocks.abandon).toHaveBeenCalledTimes(1);
+    await expect(service.commitImportSession(request)).resolves.toMatchObject({
+      status: "committed", committedCount: 0, skippedCount: 1,
+    });
+    expect(mocks.abandon).toHaveBeenCalledTimes(2);
+    expect(expenseMockBundle.saveMock).not.toHaveBeenCalled();
+    expect(mocks.synchronizeAfterMutation).not.toHaveBeenCalled();
+    expect(mocks.clearUserExpenseCache).not.toHaveBeenCalled();
+  });
+
+  test("row preparation errors release the session before any reservation", async () => {
+    const session = makeSession({ rows: [makeRow({ rowIndex: 0 })] });
+    const { service, mocks } = loadService({ sessions: [session] });
+    mocks.normalizeCategory.mockImplementationOnce(() => { throw new Error("category unavailable"); });
+
+    await expect(service.commitImportSession(request)).rejects.toThrow("category unavailable");
+    expect(mocks.reserve).not.toHaveBeenCalled();
+    await expect(service.commitImportSession(request)).resolves.toMatchObject({ committedCount: 1 });
+  });
+
+  test("a failed final save preserves row IDs and retry reuses expenses exactly once", async () => {
+    const session = makeSession({ rows: [makeRow({ rowIndex: 0 }), makeRow({ rowIndex: 1 })] });
+    const { service, expenseMockBundle } = loadService({ sessions: [session] });
+    session.save.mockRejectedValueOnce(new Error("save failed"));
+
+    await expect(service.commitImportSession(request)).rejects.toThrow("save failed");
+    expect(session).toMatchObject({ status: "previewing", committedAt: null, committedCount: 0 });
+    const ids = expenseMockBundle.store.map((expense) => expense._id);
+    expect(session.rows.map((row) => row.committedExpenseId)).toEqual(ids);
+    const retry = await service.commitImportSession(request);
+    expect(retry.rows.map((row) => row.committedExpenseId)).toEqual(ids);
+    expect(expenseMockBundle.store).toHaveLength(2);
+  });
+
+  test("the final save uses the stored owner type even when the request supplies text", async () => {
+    const owner = { toString: () => USER_ID };
+    const session = makeSession({ userId: owner, rows: [makeRow({ rowIndex: 0 })] });
+    const { service } = loadService({ sessions: [session] });
+
+    await expect(service.commitImportSession(request)).resolves.toMatchObject({ committedCount: 1 });
+    expect(session.save.mock.contexts[0].$where.userId).toBe(owner);
+  });
+
+  test("a competing submit cannot release the first attempt or write another expense", async () => {
+    const session = makeSession({ rows: [makeRow({ rowIndex: 0 })] });
+    const { service, mocks, expenseMockBundle } = loadService({ sessions: [session] });
+    mocks.reserve.mockImplementationOnce(async (options) => {
+      await expect(service.commitImportSession(request)).rejects.toMatchObject({ code: "ALREADY_COMMITTING" });
+      expect(session.status).toBe("committing");
+      return defaultReserveImpl(options);
+    });
+    await expect(service.commitImportSession(request)).resolves.toMatchObject({ committedCount: 1 });
+    expect(expenseMockBundle.store).toHaveLength(1);
+    expect(mocks.reserve).toHaveBeenCalledTimes(1);
+  });
+
+  test("a recovery write failure preserves the original reservation error", async () => {
+    const session = makeSession({ rows: [makeRow({ rowIndex: 0 })] });
+    const { service, mocks, importSessionMock } = loadService({ sessions: [session] });
+    const original = new Error("reservation unavailable");
+    mocks.reserve.mockImplementationOnce(async () => {
+      importSessionMock.findOneAndUpdate.mockRejectedValueOnce(new Error("storage unavailable"));
+      throw original;
+    });
+    await expect(service.commitImportSession(request)).rejects.toBe(original);
+    expect(importSessionMock.findOneAndUpdate).toHaveBeenCalledTimes(2);
+    expect(session.status).toBe("committing");
+    expect(mocks.synchronizeAfterMutation).not.toHaveBeenCalled();
+  });
+
+  test("a terminal save cannot overwrite expiry during a batch", async () => {
+    const session = makeSession({ rows: [makeRow({ rowIndex: 0 })] });
+    const { service, mocks } = loadService({ sessions: [session] });
+    mocks.reserve.mockImplementationOnce((options) => {
+      session.status = "expired";
+      return defaultReserveImpl(options);
+    });
+    await expect(service.commitImportSession(request)).rejects.toThrow("session changed");
+    expect(session.status).toBe("expired");
+    expect(mocks.synchronizeAfterMutation).toHaveBeenCalledTimes(1);
+  });
+
+  test.each(["clearUserExpenseCache", "synchronizeAfterMutation"])(
+    "%s failure after commit keeps the saved result available on replay", async (operation) => {
+      const session = makeSession({ rows: [makeRow({ rowIndex: 0 })] });
+      const { service, mocks, expenseMockBundle } = loadService({ sessions: [session] });
+      const failure = new Error("post-commit failure");
+      mocks[operation].mockRejectedValueOnce(failure);
+      await expect(service.commitImportSession(request)).rejects.toBe(failure);
+      expect(session.status).toBe("committed");
+      await expect(service.commitImportSession(request)).resolves.toMatchObject({ committedCount: 1 });
+      expect(mocks.synchronizeAfterMutation).toHaveBeenCalledTimes(1);
+      expect(expenseMockBundle.saveMock).toHaveBeenCalledTimes(1);
+    }
+  );
+
+  test("a lost save reply cannot reopen a session already committed in storage", async () => {
+    const session = makeSession({ rows: [makeRow({ rowIndex: 0 })] });
+    const { service, mocks, expenseMockBundle } = loadService({ sessions: [session] });
+    session.save.mockImplementationOnce(async function saveThenDisconnect() {
+      Object.assign(session, this);
+      throw new Error("reply lost");
+    });
+    await expect(service.commitImportSession(request)).rejects.toThrow("reply lost");
+    expect(session.status).toBe("committed");
+    await expect(service.commitImportSession(request)).resolves.toMatchObject({ committedCount: 1 });
+    expect(expenseMockBundle.saveMock).toHaveBeenCalledTimes(1);
+    expect(mocks.reserve).toHaveBeenCalledTimes(1);
+  });
+
+  test("recovery cannot reopen a session expired during reservation", async () => {
+    const session = makeSession({ rows: [makeRow({ rowIndex: 0 })] });
+    const { service, mocks } = loadService({ sessions: [session] });
+    mocks.reserve.mockImplementationOnce(async () => {
+      session.status = "expired";
+      throw new Error("reservation failed");
+    });
+    await expect(service.commitImportSession(request)).rejects.toThrow("reservation failed");
+    await expect(service.commitImportSession(request)).rejects.toMatchObject({ code: "SESSION_EXPIRED" });
+  });
+
+  test("accepted ₹100 rows with suggested and mapped categories both commit, with mapped taking priority", async () => {
+    const rows = [null, "Food", "Travel"].map((expenseCategory, rowIndex) => ({
+      ...makeRow({ rowIndex, expenseCategory, expenseAmount: 100 }),
+      suggestedCategory: "Food",
+    }));
+    const { service, expenseMockBundle } = loadService({ sessions: [makeSession({ rows })] });
+    const result = await service.commitImportSession({ userId: USER_ID, sessionId: SESSION_ID });
+    expect(result).toMatchObject({ committedCount: 3, skippedCount: 0 });
+    expect(expenseMockBundle.store.map((e) => e.expenseCategory)).toEqual(["Food", "Food", "Travel"]);
+    expect(result.rows[0].mapped.expenseCategory).toBe("Food");
+  });
+
+  test("a legacy accepted row without any category has an explicit skip reason", async () => {
+    const rows = [makeRow({ rowIndex: 0, expenseCategory: null }), makeRow({ rowIndex: 1 })];
+    const { service } = loadService({ sessions: [makeSession({ rows })] });
+    const result = await service.commitImportSession({ userId: USER_ID, sessionId: SESSION_ID });
+    expect(result).toMatchObject({ committedCount: 1, skippedCount: 1 });
+    expect(result.rows[0].validationErrors).toContain("MISSING_CATEGORY");
+  });
+
   test("commits every accept+valid row into an expense; skip/pending/invalid-despite-accept rows are never committed", async () => {
     const rows = [
       makeRow({ rowIndex: 0, decision: "accept", expenseDate: "2026-01-05" }),
@@ -204,8 +366,6 @@ describe("commitImportSession", () => {
     expect(result.rows[2].committedExpenseId).toBeNull();
     expect(result.rows[3].committedExpenseId).toBeNull();
 
-    // Reserve/sync/cache each run exactly ONCE for the whole batch, not
-    // once per row.
     expect(mocks.reserve).toHaveBeenCalledTimes(1);
     expect(mocks.reserve).toHaveBeenCalledWith({
       userId: USER_ID,
@@ -235,8 +395,6 @@ describe("commitImportSession", () => {
     expect(result.skippedCount).toBe(1);
     expect(result.rows[0].committedExpenseId).toBeNull();
     expect(expenseMockBundle.saveMock).not.toHaveBeenCalled();
-    // Zero eligible rows -- reserve is still called (and then immediately
-    // released) but nothing is ever synced/cached, since nothing changed.
     expect(mocks.abandon).toHaveBeenCalledTimes(1);
     expect(mocks.synchronizeAfterMutation).not.toHaveBeenCalled();
     expect(mocks.clearUserExpenseCache).not.toHaveBeenCalled();
@@ -333,8 +491,6 @@ describe("commitImportSession", () => {
       userId: USER_ID,
       id: `import:${SESSION_ID}:0`,
     });
-    // The batch still finishes and syncs normally -- a per-row duplicate
-    // is handled inline, never treated as a batch-level failure.
     expect(mocks.synchronizeAfterMutation).toHaveBeenCalledTimes(1);
     expect(result.status).toBe("committed");
   });
@@ -364,14 +520,10 @@ describe("commitImportSession", () => {
 
     const persisted = importSessionMock.store[0];
     expect(persisted.status).toBe("previewing");
-    // The row that succeeded before the failure keeps its
-    // committedExpenseId even though the session-level counts were never
-    // finalized -- the next retry's per-row idempotency key makes
-    // re-attempting it safe.
+    // Successful rows must keep their IDs across retries.
     expect(persisted.rows[0].committedExpenseId).toBeTruthy();
     expect(persisted.rows[1].committedExpenseId).toBeNull();
 
-    // Best-effort sync/cache still run even on the failure path.
     expect(mocks.synchronizeAfterMutation).toHaveBeenCalledTimes(1);
     expect(mocks.clearUserExpenseCache).toHaveBeenCalledTimes(1);
   });

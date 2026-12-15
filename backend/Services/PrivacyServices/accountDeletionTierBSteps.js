@@ -1,6 +1,13 @@
 "use strict";
 
-// Js), plus the `users` document itself last.
+const { removeExportFile } = require("../ExportServices/exportFile");
+const { runWithLease } = require("../../utils/jobLease");
+const { EXPORT_STATUSES } = require("../../utils/exportTypes");
+const ImportSession = require("../../models/ImportSession");
+const ExportRequest = require("../../models/ExportRequest");
+const NotificationPreference = require("../../models/NotificationPreference");
+const SiaPreference = require("../../models/SiaPreference");
+const AiSummaryPreference = require("../../models/AiSummaryPreference");
 
 const { ExpenseModel, IncomeModel, BudgetModel, MlFeedbackModel, UserModel } = require("../../config/Schemas");
 const MerchantCategoryRule = require("../../models/MerchantCategoryRule");
@@ -18,25 +25,51 @@ const { deleteReceiptObject } = require("../ReceiptServices/receiptStorageAdapte
 async function deleteExpensesStep(userId) { await ExpenseModel.deleteMany({ userId }); }
 async function deleteIncomesStep(userId) { await IncomeModel.deleteMany({ userId }); }
 async function deleteBudgetsStep(userId) { await BudgetModel.deleteMany({ userId }); }
-// BUD-001 (I15) -- per-category allocations, owned by `userId`.
 async function deleteCategoryBudgetsStep(userId) { await CategoryBudgetModel.deleteMany({ userId }); }
 async function deleteMerchantCategoryRulesStep(userId) { await MerchantCategoryRule.deleteMany({ userId }); }
 async function deleteRecurringExpensesStep(userId) { await RecurringExpenseModel.deleteMany({ userId }); }
 
-// Js is the ONLY module allowed to touch it directly, same rule OCR-004's own modules follow).
+async function deleteImportSessionsStep(userId) { await ImportSession.deleteMany({ userId }); }
+async function deleteNotificationPreferencesStep(userId) { await NotificationPreference.deleteMany({ userId }); }
+async function deleteSiaPreferencesStep(userId) { await SiaPreference.deleteMany({ userId }); }
+async function deleteAiSummaryPreferencesStep(userId) { await AiSummaryPreference.deleteMany({ userId }); }
+
 async function deleteReceiptsStep(userId) {
   const receipts = await Receipt.find({ userId }).select("_id storageKey").lean();
-  for (const receipt of receipts) {
+  for (const { _id, storageKey } of receipts) {
+    // Missing images count as already removed on retries.
     try {
-      await deleteReceiptObject(receipt.storageKey);
-    } catch (err) {
-      console.error("accountDeletionTierBSteps: failed to delete a receipt's storage object", {
-        receiptId: String(receipt._id),
-        errorCode: (err && err.code) || null,
-      });
+      await deleteReceiptObject(storageKey);
+    } catch {
+      throw new Error("Receipt storage cleanup incomplete");
     }
+    await Receipt.deleteOne({ _id, userId, storageKey });
   }
-  await Receipt.deleteMany({ userId });
+}
+
+async function deleteExportRequestsStep(userId) {
+  // Claim queued exports before a worker can start them.
+  await ExportRequest.deleteMany({ userId, status: EXPORT_STATUSES.QUEUED });
+  const readRequests = () => ExportRequest.find({ userId })
+    .select("_id status filePath downloadToken format deletePending").lean();
+  const removeRequests = async (requests, lease) => {
+    for (const request of requests) {
+      if (lease && !lease.isHeld()) throw new Error("Export cleanup lease lost");
+      if (request.status === EXPORT_STATUSES.QUEUED) throw new Error("New export queued during purge");
+      await removeExportFile(request);
+      await ExportRequest.deleteOne({ _id: request._id, userId });
+    }
+  };
+
+  const requests = await readRequests();
+  if (!requests.some((request) => request.status === EXPORT_STATUSES.PROCESSING)) {
+    return removeRequests(requests);
+  }
+
+  const result = await runWithLease("exportGeneration", 5 * 60 * 1000, async (lease) => {
+    await removeRequests(await readRequests(), lease);
+  }, { failOpen: false });
+  if (!result.ran) throw new Error("Export generation still active or unavailable");
 }
 
 async function deleteMlFeedbackStep(userId) { await MlFeedbackModel.deleteMany({ userId }); }
@@ -46,11 +79,12 @@ async function deleteFinancialReportStep(userId) { await FinancialReport.deleteM
 async function deleteSiaMessagesStep(userId) { await SiaMessage.deleteMany({ user: userId }); }
 async function deleteSiaSessionsStep(userId) { await SiaSession.deleteMany({ user: userId }); }
 async function deleteSiaRequestsStep(userId) { await SiaRequest.deleteMany({ user: userId }); }
-// MUST be the LAST entry in TIER_B_STEPS -- see module comment.
+// Delete the user last so interrupted cleanup can resume.
 async function deleteUserStep(userId) { await UserModel.deleteOne({ _id: userId }); }
 
-// Order: every other collection before `users`, which is always last.
 const TIER_B_STEPS = [
+  { name: "delete-export-requests", run: deleteExportRequestsStep },
+  { name: "delete-import-sessions", run: deleteImportSessionsStep },
   { name: "delete-expenses", run: deleteExpensesStep },
   { name: "delete-incomes", run: deleteIncomesStep },
   { name: "delete-budgets", run: deleteBudgetsStep },
@@ -65,11 +99,19 @@ const TIER_B_STEPS = [
   { name: "delete-sia-messages", run: deleteSiaMessagesStep },
   { name: "delete-sia-sessions", run: deleteSiaSessionsStep },
   { name: "delete-sia-requests", run: deleteSiaRequestsStep },
+  { name: "delete-notification-preferences", run: deleteNotificationPreferencesStep },
+  { name: "delete-sia-preferences", run: deleteSiaPreferencesStep },
+  { name: "delete-ai-summary-preferences", run: deleteAiSummaryPreferencesStep },
   { name: "delete-user", run: deleteUserStep },
 ];
 
 module.exports = {
   TIER_B_STEPS,
+  deleteExportRequestsStep,
+  deleteImportSessionsStep,
+  deleteNotificationPreferencesStep,
+  deleteSiaPreferencesStep,
+  deleteAiSummaryPreferencesStep,
   deleteExpensesStep,
   deleteIncomesStep,
   deleteBudgetsStep,

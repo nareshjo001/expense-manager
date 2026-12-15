@@ -1,6 +1,5 @@
 import React, { useState } from "react";
 import { format, parseISO } from "date-fns";
-// DAT-001-T06 -- all money renders through the shared formatter.
 import { formatMoney } from "../../utils/money";
 import { FormStatus } from "../a11y/FormStatus";
 import { useUpcomingRecurringQuery } from "../../hooks/queries/useUpcomingRecurringQuery";
@@ -22,51 +21,18 @@ import {
 } from "react-icons/fa";
 import "./UpcomingRecurring.css";
 
-// REC-003-T04 -- the upcoming recurring expenses view.
-// REC-003-T03 -- its empty, error and stale states.
-//
-// T03 is listed as its own task and treated as one here, because the three
-// states it names are the ones a list component usually gets wrong by
-// collapsing them:
-//
-//   EMPTY   "you have no recurring expenses" and "your recurring expenses
-//           produce nothing in this window" are different facts. The first
-//           is answered by setting one up; the second by looking further
-//           ahead. Rendering one blank panel for both tells the user nothing.
-//
-//   ERROR   a failed request must not render as an empty schedule. "No
-//           upcoming expenses" when the request actually 500'd is a lie the
-//           user may plan around, and it is the single most common way a
-//           list component misleads.
-//
-//   STALE   this is a PROJECTION of what a cron job will do. If that job has
-//           not run, occurrences are overdue and the projection's dates are
-//           already wrong in a way the user needs told. The server reports
-//           overdueCount for exactly this, and the panel surfaces it rather
-//           than quietly listing past dates as though they were upcoming.
-//
-// Pure Forecast Projection View:
-//   This section renders a clean 3-month forecast of upcoming recurring
-//   expenses. Master lifecycle controls (Edit, Pause, Resume, End) belong
-//   exclusively to the Master Section (RecurringManagement.js).
-
 const STATUS = {
   LOADING: "loading",
   READY: "ready",
   ERROR: "error",
 };
 
-// Groups occurrences by their calendar month for display. The server already
-// sorted them by due date, so a single pass preserves that order.
 function groupByMonth(occurrences) {
   const groups = [];
   let current = null;
 
   for (const occurrence of occurrences) {
-    // dueCalendarDate is the date in the app's configured time zone -- NOT
-    // derived from the ISO instant here. Formatting the instant locally would
-    // reintroduce the off-by-one-day bug for any viewer west of UTC, which is
-    // the whole reason the server sends this field.
+    // Group by the app's calendar date to avoid device time zone shifts.
     const monthKey = occurrence.dueCalendarDate.slice(0, 7);
     if (!current || current.monthKey !== monthKey) {
       current = { monthKey, occurrences: [] };
@@ -79,12 +45,9 @@ function groupByMonth(occurrences) {
 }
 
 function monthLabel(monthKey) {
-  // monthKey is YYYY-MM; parse as a date-only value so no time zone shift
-  // applies to a label that has no time component.
   return format(parseISO(`${monthKey}-01`), "MMMM yyyy");
 }
 
-// Maps expense name and category to matching visual icon
 const getRecurringIcon = (name = "", category = "") => {
   const combined = `${name} ${category}`.trim().toLowerCase();
   if (
@@ -258,7 +221,6 @@ const UpcomingRecurring = () => {
     );
   }
 
-  // ERROR -- deliberately not rendered as an empty list. See the header.
   if (isActualError) {
     const errorMessage =
       error?.response?.data?.message ||
@@ -287,7 +249,16 @@ const UpcomingRecurring = () => {
   const summary = payload?.summary ?? {};
   const groups = groupByMonth(occurrences);
 
-  // EMPTY -- two distinct cases, two distinct messages.
+  const overdueNotice = summary.overdueCount > 0 && (
+    <div className="upcoming-recurring__stale" role="status">
+      <strong>
+        {summary.overdueCount} {summary.overdueCount === 1 ? "occurrence" : "occurrences"} overdue.
+      </strong>{" "}
+      The scheduled job catches up one per day.
+      {occurrences.length > 0 && " The dates below show when payments were due."}
+    </div>
+  );
+
   if (occurrences.length === 0) {
     const hasNoDefinitions = (summary.definitionCount ?? 0) === 0;
     return (
@@ -298,11 +269,13 @@ const UpcomingRecurring = () => {
             <h2 className="upcoming-recurring__title">Upcoming recurring</h2>
           </div>
         </div>
-        <p className="upcoming-recurring__muted">
-          {hasNoDefinitions
-            ? "You haven't marked any expenses as recurring yet. Mark one from your expenses list and it will show up here."
-            : "Your recurring expenses have nothing due in the next few months."}
-        </p>
+        {overdueNotice || (
+          <p className="upcoming-recurring__muted">
+            {hasNoDefinitions
+              ? "You haven't marked any expenses as recurring yet. Mark one from your expenses list and it will show up here."
+              : "Your recurring expenses have nothing due in the next few months."}
+          </p>
+        )}
       </section>
     );
   }
@@ -324,17 +297,7 @@ const UpcomingRecurring = () => {
         </p>
       </div>
 
-      {/* STALE -- the schedule is behind, so these dates are already wrong. */}
-      {summary.overdueCount > 0 && (
-        <div className="upcoming-recurring__stale" role="status">
-          <strong>
-            {summary.overdueCount} {summary.overdueCount === 1 ? "occurrence" : "occurrences"} overdue.
-          </strong>{" "}
-          These were due already but haven't been logged yet — the scheduled
-          job catches up one per day, so the dates below are when they were
-          due, not when they'll appear.
-        </div>
-      )}
+      {overdueNotice}
 
       <div className="upcoming-recurring__groups">
         {groups.map((group) => (

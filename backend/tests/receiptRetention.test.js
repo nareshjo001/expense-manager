@@ -1,16 +1,3 @@
-// OCR-004-T07 -- cron/receiptRetention.js's runReceiptRetentionJob.
-//
-// node-cron's own schedule() is not exercised here (no real clock/interval
-// -- matches this codebase's other cron tests, which test the JOB BODY
-// directly, see tests/exportCleanup.test.js). The Receipt model, the
-// storage adapter, the lease and the logger are all faked/mocked.
-//
-// Services/ReceiptServices/receiptStorageAdapter.js is being built by a
-// parallel task and may not exist on disk yet, so it is mocked with
-// { virtual: true } -- this suite does not depend on that file's real
-// presence, only on its documented signature,
-// async deleteReceiptObject(storageKey), idempotent for an already-gone
-// object (resolves, never throws for that case).
 "use strict";
 
 const CRON_PATH = "node-cron";
@@ -19,10 +6,6 @@ const STORAGE_ADAPTER_PATH = "../Services/ReceiptServices/receiptStorageAdapter"
 const LEASE_PATH = "../utils/jobLease";
 const LOGGER_PATH = "../utils/logger";
 
-// Real, un-mocked -- pure constants/functions, no DB or network access.
-// Fixtures below are built FROM these so this suite would fail if
-// receiptLifecycle.js's own retention rule ever drifted from what this
-// cron's Mongo query encodes.
 const {
   RECEIPT_UNLINKED_RETENTION_DAYS,
   isEligibleForRetentionSweep,
@@ -31,12 +14,7 @@ const {
 const DAY_MS = 24 * 60 * 60 * 1000;
 const RETENTION_MS = RECEIPT_UNLINKED_RETENTION_DAYS * DAY_MS;
 
-// A minimal in-memory stand-in for Receipt's find/findOneAndDelete, the
-// same shape tests/exportCleanup.test.js's buildStore uses -- plus an
-// optional hook fired right before findOneAndDelete's match check, used
-// by the race-condition test to simulate a concurrent link happening
-// between the batch find() and this item's per-item delete.
-function buildStore(docs, { onFindOneAndDelete } = {}) {
+function buildStore(docs, { afterBatchRead } = {}) {
   const state = docs.map((d) => ({ ...d }));
 
   function matches(d, filter) {
@@ -44,6 +22,9 @@ function buildStore(docs, { onFindOneAndDelete } = {}) {
     if (filter.linkedExpenseId !== undefined && d.linkedExpenseId !== filter.linkedExpenseId) {
       return false;
     }
+    if (filter.storageKey !== undefined && d.storageKey !== filter.storageKey) return false;
+    if ("retentionStartedAt" in filter && (d.retentionStartedAt ?? null) !== filter.retentionStartedAt) return false;
+    if (filter.uploadedAt?.$lt && !(d.uploadedAt < filter.uploadedAt.$lt)) return false;
     if (filter.uploadedAt && filter.uploadedAt.$lte) {
       if (!(d.uploadedAt instanceof Date) || d.uploadedAt.getTime() > filter.uploadedAt.$lte.getTime()) {
         return false;
@@ -54,9 +35,18 @@ function buildStore(docs, { onFindOneAndDelete } = {}) {
 
   return {
     state,
-    find: jest.fn(async (filter = {}) => state.filter((d) => matches(d, filter)).map((d) => ({ ...d }))),
+    find: jest.fn(async (filter = {}) => {
+      const batch = state.filter((d) => matches(d, filter)).map((d) => ({ ...d }));
+      if (afterBatchRead) afterBatchRead(state);
+      return batch;
+    }),
+    findOneAndUpdate: jest.fn(async (filter, update) => {
+      const doc = state.find((d) => matches(d, filter));
+      if (!doc) return null;
+      Object.assign(doc, update.$set);
+      return { ...doc };
+    }),
     findOneAndDelete: jest.fn(async (filter = {}) => {
-      if (onFindOneAndDelete) onFindOneAndDelete(filter, state);
       const idx = state.findIndex((d) => matches(d, filter));
       if (idx === -1) return null;
       const [removed] = state.splice(idx, 1);
@@ -71,15 +61,15 @@ function unlinkedReceipt(overrides = {}) {
     userId: "user1",
     storageKey: "gridfs-key-1",
     linkedExpenseId: null,
-    uploadedAt: new Date(Date.now() - RETENTION_MS - DAY_MS), // clearly past the window
+    uploadedAt: new Date(Date.now() - RETENTION_MS - DAY_MS),
     ...overrides,
   };
 }
 
-function loadJob({ docs, deleteReceiptObjectImpl, onFindOneAndDelete } = {}) {
+function loadJob({ docs, deleteReceiptObjectImpl, afterBatchRead } = {}) {
   jest.resetModules();
 
-  const store = buildStore(docs || [], { onFindOneAndDelete });
+  const store = buildStore(docs || [], { afterBatchRead });
   const deleteReceiptObject = jest.fn(deleteReceiptObjectImpl || (async () => {}));
   const scheduled = {};
 
@@ -96,9 +86,6 @@ function loadJob({ docs, deleteReceiptObjectImpl, onFindOneAndDelete } = {}) {
     () => ({ deleteReceiptObject }),
     { virtual: true }
   );
-  // The lease is not under test here (job-level lease behaviour belongs to
-  // jobLease.test.js); run the body directly, same as the sibling
-  // exportCleanup/retryPush tests.
   jest.doMock(LEASE_PATH, () => ({
     runWithLease: async (_name, _ttl, fn) => {
       await fn({ isHeld: () => true });
@@ -141,7 +128,7 @@ describe("runReceiptRetentionJob -- leaves a not-yet-eligible receipt alone", ()
   test("an unlinked receipt NOT yet past the retention window is left untouched", async () => {
     const notYetEligible = unlinkedReceipt({
       _id: "receipt2",
-      uploadedAt: new Date(Date.now() - DAY_MS), // one day old, nowhere near 90
+      uploadedAt: new Date(Date.now() - DAY_MS),
     });
     expect(isEligibleForRetentionSweep(notYetEligible, new Date())).toBe(false);
 
@@ -162,10 +149,6 @@ describe("runReceiptRetentionJob -- a linked receipt is never touched", () => {
       linkedExpenseId: "expense-1",
       uploadedAt: new Date(Date.now() - RETENTION_MS * 10),
     });
-    // Built from and verified against the real receiptLifecycle rule, not
-    // a hand-rolled duplicate of it -- this assertion (and the fixture it
-    // guards) would fail on its own if that rule's linked-receipt
-    // exclusion ever drifted.
     expect(isEligibleForRetentionSweep(linkedButAncient, new Date())).toBe(false);
 
     const { run, store, deleteReceiptObject } = loadJob({ docs: [linkedButAncient] });
@@ -180,8 +163,6 @@ describe("runReceiptRetentionJob -- a linked receipt is never touched", () => {
 
 describe("runReceiptRetentionJob -- idempotent against an already-gone storage object", () => {
   test("a receipt whose GridFS object is already gone still gets its document removed without the job throwing", async () => {
-    // deleteReceiptObject is documented idempotent: an already-gone
-    // object is a successful no-op, i.e. it resolves rather than throws.
     const receipt = unlinkedReceipt({ _id: "receipt4", storageKey: "already-gone-key" });
 
     const { run, store, deleteReceiptObject } = loadJob({
@@ -197,7 +178,7 @@ describe("runReceiptRetentionJob -- idempotent against an already-gone storage o
 });
 
 describe("runReceiptRetentionJob -- fail-open per item on a genuine storage failure", () => {
-  test("one item's non-idempotent-covered storage delete failure leaves that document untouched and does not stop the rest of the batch", async () => {
+  test("a storage failure keeps the record for retry and does not stop the rest of the batch", async () => {
     const failing = unlinkedReceipt({ _id: "receiptFail", storageKey: "key-fail" });
     const okay = unlinkedReceipt({ _id: "receiptOk", storageKey: "key-ok" });
 
@@ -214,12 +195,10 @@ describe("runReceiptRetentionJob -- fail-open per item on a genuine storage fail
 
     expect(deleteReceiptObject).toHaveBeenCalledTimes(2);
 
-    // The failing item's document is left alone so a later sweep retries.
     const stillThere = store.state.find((d) => d._id === "receiptFail");
     expect(stillThere).toBeDefined();
     expect(stillThere.storageKey).toBe("key-fail");
 
-    // The rest of the batch still gets processed.
     expect(store.state.find((d) => d._id === "receiptOk")).toBeUndefined();
   });
 
@@ -292,25 +271,66 @@ describe("runReceiptRetentionJob -- race condition: relinked between find() and 
   test("a receipt that got linked between the initial find and the per-item delete is NOT deleted", async () => {
     const receipt = unlinkedReceipt({ _id: "receiptRace", storageKey: "key-race" });
 
-    const { run, store } = loadJob({
+    const { run, store, deleteReceiptObject } = loadJob({
       docs: [receipt],
-      // Simulate a user linking the receipt to an expense in the window
-      // between the batch find() (which already returned this doc as
-      // unlinked) and this item's per-item findOneAndDelete re-check.
-      onFindOneAndDelete: (filter, state) => {
-        const doc = state.find((d) => String(d._id) === String(filter._id));
-        if (doc) doc.linkedExpenseId = "expense-just-linked";
-      },
+      afterBatchRead: (state) => { state[0].linkedExpenseId = "expense-just-linked"; },
     });
 
     await run();
 
-    // The CAS-guarded findOneAndDelete must not match once linkedExpenseId
-    // is no longer null, so the document survives (now correctly linked,
-    // not deleted).
+    expect(deleteReceiptObject).not.toHaveBeenCalled();
     const survivor = store.state.find((d) => d._id === "receiptRace");
     expect(survivor).toBeDefined();
     expect(survivor.linkedExpenseId).toBe("expense-just-linked");
+  });
+});
+
+describe("receipt retention boundaries and recovery", () => {
+  afterEach(() => jest.useRealTimers());
+
+  test("the exact cutoff is preserved, one millisecond older is eligible", async () => {
+    jest.useFakeTimers().setSystemTime(new Date("2026-12-13T06:00:00Z"));
+    const cutoff = Date.now() - RETENTION_MS;
+    const { run, store, deleteReceiptObject } = loadJob({ docs: [
+      unlinkedReceipt({ uploadedAt: new Date(cutoff) }),
+      unlinkedReceipt({ _id: "older", storageKey: "old-key", uploadedAt: new Date(cutoff - 1) }),
+    ] });
+    await run();
+    expect(deleteReceiptObject.mock.calls).toEqual([["old-key"]]);
+    expect(store.state.map((doc) => doc._id)).toEqual(["receipt1"]);
+  });
+
+  test("an uncertain storage failure keeps the receipt reserved for a later sweep", async () => {
+    const { run, store, deleteReceiptObject } = loadJob({ docs: [unlinkedReceipt()] });
+    deleteReceiptObject.mockRejectedValueOnce(new Error("storage timeout"));
+    await run();
+    expect(store.state[0].retentionStartedAt).toBeInstanceOf(Date);
+    expect(store.state[0].storageKey).toBe("gridfs-key-1");
+    await run();
+    expect(deleteReceiptObject).toHaveBeenCalledTimes(2);
+    expect(store.state).toHaveLength(0);
+  });
+
+  test("an interrupted record delete retries without exposing a missing image", async () => {
+    const images = new Set(["gridfs-key-1"]);
+    const { run, store } = loadJob({
+      docs: [unlinkedReceipt()],
+      deleteReceiptObjectImpl: async (key) => { images.delete(key); },
+    });
+    store.findOneAndDelete.mockRejectedValueOnce(new Error("db timeout"));
+    await run();
+    expect(images.size).toBe(0);
+    expect(store.state[0].retentionStartedAt).toBeInstanceOf(Date);
+    await run();
+    expect(store.state).toHaveLength(0);
+  });
+
+  test("a failed claim leaves the image and record intact", async () => {
+    const { run, store, deleteReceiptObject } = loadJob({ docs: [unlinkedReceipt()] });
+    store.findOneAndUpdate.mockRejectedValueOnce(new Error("claim failed"));
+    await run();
+    expect(deleteReceiptObject).not.toHaveBeenCalled();
+    expect(store.state).toHaveLength(1);
   });
 });
 

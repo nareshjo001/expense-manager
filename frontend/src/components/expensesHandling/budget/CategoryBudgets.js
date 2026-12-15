@@ -6,10 +6,9 @@ import './CategoryBudgetsEmpty.css';
 import './CategoryBudgetsList.css';
 import '../../common/QueryState.css';
 import QueryState from '../../common/QueryState';
-// DAT-001-T06 -- all money renders through the shared formatter; the API
-// sends integer paise, so formatMinor is used directly.
 import { formatMinor, formatMoneyApprox } from '../../../utils/money';
 import { useCategoryBudgetsQuery } from '../../../hooks/queries/useCategoryBudgetsQuery';
+import { useCalendarDay } from '../../../hooks/useCalendarMonth';
 import { useSaveCategoryBudgetMutation } from '../../../hooks/mutations/useSaveCategoryBudgetMutation';
 import { useDeleteCategoryBudgetMutation } from '../../../hooks/mutations/useDeleteCategoryBudgetMutation';
 import {
@@ -29,15 +28,8 @@ import {
   FaChevronRight,
 } from 'react-icons/fa';
 
-// BUD-001-T05 -- per-category monthly budgets on top of (never replacing)
-// the total monthly budget SetBudget manages. Every financial fact shown
-// here (spent, remaining, status, projection, over-allocation) comes from
-// the backend summary (docs/budgets/BUD-001-T01-category-budget-invariants.md
-// section 3); this component only formats it.
-
 const MONTH_PATTERN = /^\d{4}-(0[1-9]|1[0-2])$/;
-// Read-side bucket for invalid legacy data; the backend rejects budgeting it
-// (RESERVED_CATEGORY), so it is never offered as a suggestion.
+// The legacy fallback category cannot receive a budget.
 const RESERVED_CATEGORY = 'Uncategorized';
 
 const STATUS_CLASS = {
@@ -47,10 +39,6 @@ const STATUS_CLASS = {
   Overspent: 'overspent',
 };
 
-// Display text for the backend status in the populated list. Only the
-// wording of Safe changes ("On track", as in the reference design); the
-// backend value is still what drives styling and the progress bar's
-// accessible value text.
 const STATUS_LABEL = {
   Safe: 'On track',
   Warning: 'Warning',
@@ -58,22 +46,14 @@ const STATUS_LABEL = {
   Overspent: 'Overspent',
 };
 
-// Both panels list at most this many rows; further rows scroll inside the
-// list, and a list with fewer rows is only as tall as its rows.
 const MAX_VISIBLE_ROWS = 4;
 
-// Caps a list at MAX_VISIBLE_ROWS rows. Rows can differ in height (an open
-// budget row carries its details, long names wrap), so the window is
-// measured rather than a fixed pixel height: it is exactly four rows tall --
-// the first four, or the four ending at the open row (openRowClass) when
-// that row sits further down. Re-measures whenever a row changes size.
 const useVisibleRowCap = (listRef, deps, openRowClass) => {
   useLayoutEffect(() => {
     const list = listRef.current;
     if (!list) return undefined;
 
-    // Writes the cap only when it changes, so a re-fit that measures the
-    // same height leaves the layout alone.
+    // Avoid layout loops by writing only changed heights.
     const setMaxHeight = (value) => {
       if (list.style.maxHeight !== value) list.style.maxHeight = value;
     };
@@ -94,12 +74,10 @@ const useVisibleRowCap = (listRef, deps, openRowClass) => {
       const height = bottom - top
         + (parseFloat(style.paddingTop) || 0)
         + (parseFloat(style.paddingBottom) || 0);
-      // Without layout (e.g. jsdom) keep the stylesheet's fallback cap.
       setMaxHeight(height > 0 ? `${Math.ceil(height)}px` : '');
       return openIndex >= 0 ? rows[openIndex] : null;
     };
 
-    // Keep a newly opened (or newly saved) row fully visible in the list.
     const openRow = fit();
     if (openRow) {
       const listBox = list.getBoundingClientRect();
@@ -109,11 +87,7 @@ const useVisibleRowCap = (listRef, deps, openRowClass) => {
     }
 
     if (typeof ResizeObserver === 'undefined') return undefined;
-    // Re-fit on the next animation frame, not inside the observer callback:
-    // changing the cap there can add or remove the page scrollbar, which
-    // resizes every observed row again within the same frame, and the
-    // browser then reports "ResizeObserver loop completed with undelivered
-    // notifications". Any number of row resizes share one pending frame.
+    // Defer layout writes until the next frame.
     let frame = 0;
     const observer = new ResizeObserver(() => {
       if (frame) return;
@@ -130,7 +104,6 @@ const useVisibleRowCap = (listRef, deps, openRowClass) => {
   }, deps); // eslint-disable-line react-hooks/exhaustive-deps
 };
 
-// errorCode -> inline message. Codes from the T01 contract.
 const ERROR_MESSAGES = {
   CATEGORY_BUDGET_EXCEEDS_TOTAL:
     'This would allocate more than your monthly total budget. Lower this amount, reduce another category, or raise the total budget.',
@@ -165,8 +138,6 @@ const monthHeaderDisplay = (monthKey) => {
   return format(new Date(year, month - 1, 1), 'MMMM , yyyy');
 };
 
-// Integer paise -> the plain rupee string an amount input expects
-// ("1500.00"), without going through float arithmetic.
 const minorToInputValue = (minor) => {
   const rupees = Math.trunc(minor / 100);
   const paise = String(Math.abs(minor % 100)).padStart(2, '0');
@@ -176,9 +147,6 @@ const minorToInputValue = (minor) => {
 const formatPercent = (value) =>
   `${Number(value).toLocaleString('en-IN', { maximumFractionDigits: 1 })}%`;
 
-// Maps a rejected mutation (or a 200 with success:false) to
-// { message, field } for inline display. 401/429 are already handled by the
-// shared axios interceptor (re-auth / toast), so nothing inline is added.
 const describeError = (error) => {
   const response = error?.response;
   if (!response) {
@@ -241,12 +209,12 @@ const EmptyCategoryBudgetsArt = () => (
         </radialGradient>
       </defs>
 
-      {/* Soft background glow */}
+      {/* Background glow */}
       <ellipse cx="140" cy="115" rx="85" ry="55" fill="url(#cb-empty-glow)" />
       <ellipse cx="200" cy="125" rx="75" ry="50" fill="url(#cb-empty-glow)" />
       <ellipse cx="170" cy="120" rx="95" ry="55" fill="url(#cb-empty-glow)" />
 
-      {/* Accent rays at top right */}
+      {/* Accent rays */}
       <path
         d="M236 44 L240 34"
         stroke="var(--cb-empty-accent, #db2777)"
@@ -260,7 +228,7 @@ const EmptyCategoryBudgetsArt = () => (
         strokeLinecap="round"
       />
 
-      {/* Clipboard board */}
+      {/* Clipboard */}
       <rect
         x="105"
         y="48"
@@ -272,7 +240,7 @@ const EmptyCategoryBudgetsArt = () => (
         strokeWidth="5.5"
       />
 
-      {/* Top Clip */}
+      {/* Clip */}
       <rect
         x="138"
         y="42"
@@ -287,7 +255,7 @@ const EmptyCategoryBudgetsArt = () => (
       />
       <circle cx="170" cy="40" r="4" fill="var(--cb-empty-board-bg, #ffffff)" />
 
-      {/* Checklist items */}
+      {/* Checklist */}
       <circle cx="135" cy="85" r="5.5" fill="var(--cb-empty-bullet, #f472b6)" />
       <rect x="150" y="80.5" width="68" height="9" rx="4.5" fill="var(--cb-empty-line, #fbcfe8)" />
 
@@ -297,7 +265,7 @@ const EmptyCategoryBudgetsArt = () => (
       <circle cx="135" cy="145" r="5.5" fill="var(--cb-empty-bullet, #f472b6)" />
       <rect x="150" y="140.5" width="48" height="9" rx="4.5" fill="var(--cb-empty-line, #fbcfe8)" />
 
-      {/* Plus badge on bottom right */}
+      {/* Add badge */}
       <circle cx="235" cy="172" r="26" fill="var(--cb-empty-accent, #db2777)" />
       <path
         d="M235 160 V184 M223 172 H247"
@@ -309,11 +277,6 @@ const EmptyCategoryBudgetsArt = () => (
   </div>
 );
 
-// Populated-list row: a collapsible summary (icon, name, "spent of budget",
-// status, chevron) over a detail area holding the existing progress bar,
-// figures, at-risk projection and Edit/Delete/confirm controls. Every value
-// is the backend row formatted through formatMinor -- nothing is computed
-// here beyond clamping the bar width.
 const CategoryBudgetRow = ({
   row,
   writable,
@@ -414,7 +377,7 @@ const CategoryBudgetRow = ({
             </div>
           </dl>
 
-          {row.atRisk && (
+          {writable && row.atRisk && (
             <p className="category-budget-at-risk">
               On pace to exceed this budget
               {typeof row.projectedSpentMinor === 'number' &&
@@ -479,8 +442,13 @@ const CategoryBudgets = () => {
   const suggestionsId = `${idPrefix}-suggestions`;
   const formErrorId = `${idPrefix}-form-error`;
 
-  const [month, setMonth] = useState(currentMonthKey);
+  const day = useCalendarDay();
+  const liveMonth = day.slice(0, 7);
+  const [selectedMonth, setSelectedMonth] = useState(null);
   const [form, setForm] = useState(EMPTY_FORM);
+  // Follow the current month until the user selects one.
+  const draftMonth = form.category || form.amount ? form.month : null;
+  const month = selectedMonth ?? draftMonth ?? liveMonth;
   const [editingId, setEditingId] = useState(null);
   const [confirmingDeleteId, setConfirmingDeleteId] = useState(null);
   const [formError, setFormError] = useState(null);
@@ -492,11 +460,10 @@ const CategoryBudgets = () => {
   const categoryInputRef = useRef(null);
   const suggestionMenuRef = useRef(null);
   const amountInputRef = useRef(null);
-  // Accordion: the id of the open row, or null when every row is collapsed
-  // (the default).
   const [expandedId, setExpandedId] = useState(null);
 
-  const query = useCategoryBudgetsQuery(month);
+  const displayedMonth = useRef(month);
+  const query = useCategoryBudgetsQuery(month, day);
   const saveMutation = useSaveCategoryBudgetMutation();
   const deleteMutation = useDeleteCategoryBudgetMutation();
 
@@ -505,10 +472,9 @@ const CategoryBudgets = () => {
   const categories = summary?.categories ?? [];
   const unbudgeted = summary?.unbudgetedCategories ?? [];
   const totals = summary?.totals;
-  const writable = summary?.writable === true;
+  const writable = summary?.writable === true && month >= liveMonth;
 
-  // Resolved during render: if the open row disappears (deleted, or a month
-  // switch), every row is collapsed again.
+  // The open row can disappear during a refresh.
   const openRowId =
     expandedId !== null && categories.some((c) => c.id === expandedId) ? expandedId : null;
 
@@ -521,8 +487,6 @@ const CategoryBudgets = () => {
   useVisibleRowCap(budgetListRef, [categories, openRowId], 'category-budget-row--expanded');
   useVisibleRowCap(unbudgetedListRef, [unbudgeted]);
 
-  // No canonical category list exists client-side (CAT-001 categories are
-  // free text), so suggest the categories this month already has data for.
   const seenSuggestions = new Set();
   const suggestions = [...unbudgeted, ...categories]
     .map((c) => c.category)
@@ -537,8 +501,6 @@ const CategoryBudgets = () => {
     name.toLocaleLowerCase().includes(form.category.trim().toLocaleLowerCase())
   );
 
-  // Save/delete confirmations are transient feedback, not persistent page
-  // content. Clear the current message and its timer on replacement/unmount.
   useEffect(() => {
     if (!notice) return undefined;
     const timeout = window.setTimeout(() => setNotice(''), NOTICE_DURATION_MS);
@@ -568,7 +530,7 @@ const CategoryBudgets = () => {
   };
 
   const selectSuggestion = (name) => {
-    setForm((current) => ({ ...current, category: name }));
+    setForm((current) => ({ ...current, month, category: name }));
     categoryInputRef.current?.focus();
     closeSuggestions();
   };
@@ -622,16 +584,22 @@ const CategoryBudgets = () => {
     closeSuggestions();
   };
 
-  const handleMonthChange = (e) => {
-    const next = e.target.value;
-    // Ignore partial/cleared input rather than issuing an INVALID_MONTH read.
-    if (!MONTH_PATTERN.test(next)) return;
-    setMonth(next);
-    resetForm();
+  useLayoutEffect(() => {
+    if (displayedMonth.current === month) return;
+    displayedMonth.current = month;
     setExpandedId(null);
     setConfirmingDeleteId(null);
     setListError(null);
+    setFormError(null);
     setNotice('');
+    closeSuggestions();
+  }, [month, closeSuggestions]);
+
+  const handleMonthChange = (e) => {
+    const next = e.target.value;
+    if (!MONTH_PATTERN.test(next)) return;
+    setSelectedMonth(next);
+    resetForm();
   };
 
   const monthInputRef = useRef(null);
@@ -643,7 +611,6 @@ const CategoryBudgets = () => {
           monthInputRef.current.showPicker();
           return;
         } catch (err) {
-          // Fall through
         }
       }
       monthInputRef.current.focus();
@@ -653,13 +620,9 @@ const CategoryBudgets = () => {
   const handleEdit = (row) => {
     closeSuggestions();
     setEditingId(row.id);
-    setForm({ category: row.category, amount: minorToInputValue(row.amountMinor) });
+    setForm({ month, category: row.category, amount: minorToInputValue(row.amountMinor) });
     setFormError(null);
     setNotice('');
-    // The form sits below the panels; bring it into view so the edit is
-    // obvious. On narrow screens, do not focus the amount automatically:
-    // that summons the virtual keyboard and obscures the field the user
-    // needs to edit. Desktop retains its established focus behavior.
     requestAnimationFrame(() => {
       const input = amountInputRef.current;
       if (!input) return;
@@ -673,14 +636,15 @@ const CategoryBudgets = () => {
     e.preventDefault();
     const category = form.category.trim();
     const amount = form.amount.trim();
-    if (!category || !amount || saveMutation.isPending) return;
+    if (!writable || month < currentMonthKey() || !category || !amount || saveMutation.isPending) return;
 
     setFormError(null);
     setNotice('');
     saveMutation.mutate(
-      { month, category, amount },
+      { month, category, amount, day },
       {
         onSuccess: (data) => {
+          if (displayedMonth.current !== month) return;
           if (!data?.success) {
             setFormError(describeError(data));
             return;
@@ -691,19 +655,21 @@ const CategoryBudgets = () => {
           resetForm();
         },
         onError: (error) => {
-          setFormError(describeError(error));
+          if (displayedMonth.current === month) setFormError(describeError(error));
         },
       }
     );
   };
 
   const handleConfirmDelete = (row) => {
+    if (!writable || month < currentMonthKey()) return;
     setListError(null);
     setNotice('');
     deleteMutation.mutate(
-      { id: row.id, month },
+      { id: row.id, month, day },
       {
         onSuccess: (data) => {
+          if (displayedMonth.current !== month) return;
           setConfirmingDeleteId(null);
           if (!data?.success) {
             setListError(describeError(data));
@@ -713,6 +679,7 @@ const CategoryBudgets = () => {
           setNotice(`Deleted the ${row.category} budget.`);
         },
         onError: (error) => {
+          if (displayedMonth.current !== month) return;
           setConfirmingDeleteId(null);
           setListError(describeError(error));
         },
@@ -756,7 +723,7 @@ const CategoryBudgets = () => {
   const renderTotals = () => (
     <div className="category-budgets-summary-section">
       <div className="category-budgets-summary-cards">
-        {/* Card 1: Total Budget */}
+        {/* Total budget */}
         <div className="category-budgets-summary-card category-budgets-summary-card--total">
           <div className="category-budgets-stat-icon-wrap category-budgets-stat-icon-wrap--pink">
             <FaWallet aria-hidden="true" />
@@ -769,7 +736,7 @@ const CategoryBudgets = () => {
           </div>
         </div>
 
-        {/* Card 2: Allocated */}
+        {/* Allocated */}
         <div className="category-budgets-summary-card category-budgets-summary-card--allocated">
           <div className="category-budgets-stat-icon-wrap category-budgets-stat-icon-wrap--purple">
             <FaCoins aria-hidden="true" />
@@ -782,7 +749,7 @@ const CategoryBudgets = () => {
           </div>
         </div>
 
-        {/* Card 3: Unallocated */}
+        {/* Unallocated */}
         <div className="category-budgets-summary-card category-budgets-summary-card--unallocated">
           <div className="category-budgets-stat-icon-wrap category-budgets-stat-icon-wrap--coral">
             <FaChartPie aria-hidden="true" />
@@ -802,7 +769,7 @@ const CategoryBudgets = () => {
           </div>
         </div>
 
-        {/* Card 4: Unbudgeted Spending */}
+        {/* Unbudgeted spending */}
         <div className="category-budgets-summary-card category-budgets-summary-card--unbudgeted">
           <div className="category-budgets-stat-icon-wrap category-budgets-stat-icon-wrap--pink">
             <FaChartLine aria-hidden="true" />
@@ -875,7 +842,7 @@ const CategoryBudgets = () => {
                 maxLength={50}
                 readOnly={Boolean(editingId)}
                 onChange={(e) => {
-                  setForm((f) => ({ ...f, category: e.target.value }));
+                  setForm((f) => ({ ...f, month, category: e.target.value }));
                   setActiveSuggestionIndex(-1);
                   openSuggestions();
                 }}
@@ -902,7 +869,7 @@ const CategoryBudgets = () => {
                 step="0.01"
                 placeholder="Enter amount"
                 value={form.amount}
-                onChange={(e) => setForm((f) => ({ ...f, amount: e.target.value }))}
+                onChange={(e) => setForm((f) => ({ ...f, month, amount: e.target.value }))}
                 aria-invalid={formError?.field === 'amount' ? true : undefined}
                 aria-describedby={formError ? formErrorId : undefined}
                 required
@@ -1025,6 +992,13 @@ const CategoryBudgets = () => {
               </p>
             )}
 
+            {!writable && draftMonth === month && (
+              <p className="category-budgets-note" role="status">
+                Unsaved {monthLabel(month)} draft — {form.category || 'No category'}
+                {form.amount && ` · ₹${form.amount}`}. Copy these details before switching months.
+              </p>
+            )}
+
             {renderTotals()}
 
             {notice && (
@@ -1040,7 +1014,7 @@ const CategoryBudgets = () => {
             )}
 
             <div className={`category-budgets-panels${categories.length > 0 ? ' category-budgets-panels--list' : ''}`}>
-              {/* Left Panel: Category Budgets or Illustrated Empty State */}
+              {/* Category budgets */}
               <div className={`category-budgets-panel category-budgets-panel--left${categories.length === 0 ? ' category-budgets-panel--empty' : ' category-budgets-panel--list'}`}>
                 {categories.length === 0 ? (
                   <div className="category-budgets-empty">
@@ -1093,7 +1067,7 @@ const CategoryBudgets = () => {
                 )}
               </div>
 
-              {/* Right Panel: Unbudgeted Categories */}
+              {/* Unbudgeted categories */}
               <div className="category-budgets-panel category-budgets-panel--right">
 
                 <div className="category-budgets-panel-header">

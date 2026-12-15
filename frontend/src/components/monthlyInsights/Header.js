@@ -1,6 +1,6 @@
 import { FaCalendarAlt, FaCreditCard, FaThLarge, FaArrowUp, FaArrowDown } from "react-icons/fa";
-// DAT-001-T06 -- all money renders through the shared formatter.
 import { formatMoney } from "../../utils/money";
+import { format } from "date-fns";
 import { FaArrowTrendUp, FaArrowTrendDown, FaPen } from "react-icons/fa6";
 import { HiSparkles } from "react-icons/hi2";
 import { useBudgetSummary } from "../../hooks/queries/useBudgetSummary";
@@ -12,25 +12,19 @@ import { useUpdateBudgetMutation } from "../../hooks/mutations/useUpdateBudgetMu
 import "./Header.css";
 import "../common/QueryState.css";
 
-// Monthly budget insights header: summary cards plus an inline budget-edit modal.
 export default function Header({ summary }) {
-  // FE-001-T08 -- this is a SEPARATE subscription to the budgets query from
-  // SetBudget.js's own (both derive from the same useBudgetsQuery cache).
-  // Previously ignored isLoading/isError entirely and rendered totalBudget
-  // (defaulting to 0) regardless of query state.
   const { totalBudget, budgetStatus, refetchBudgets } = useBudgetSummary();
-  const [editBudget, setEditBudget] = useState(false);
+  const [editMonth, setEditMonth] = useState(null);
+  const currentMonth = format(new Date(), "MMM yyyy");
+  const editBudget = editMonth === currentMonth;
   const [newBudget, setNewBudget] = useState(totalBudget || "");
 
   const [animate, setAnimate] = useState(false);
 
   const updateBudgetMutation = useUpdateBudgetMutation();
 
-  // FE-a11y: the edit-budget overlay had no dialog semantics -- no
-  // role="dialog", no focus trap, no Escape handling -- same gap as
-  // DeleteAlert/SaveRuleAlert/IncomeModal, fixed the same way.
   const editBudgetDialogRef = useRef(null);
-  useModalA11y(editBudgetDialogRef, () => setEditBudget(false), editBudget);
+  useModalA11y(editBudgetDialogRef, () => setEditMonth(null), editBudget);
 
   useEffect(() => {
     if (editBudget) {
@@ -60,7 +54,17 @@ export default function Header({ summary }) {
  
   const handleBudgetSubmit = (e) => {
     e.preventDefault();
-    updateBudgetMutation.mutate(newBudget, {
+    const now = new Date();
+    if (editMonth !== format(now, "MMM yyyy")) {
+      setEditMonth(null);
+      expenseAddErrorToast({ message: "The month changed. Reopen the budget to edit it." });
+      return;
+    }
+    updateBudgetMutation.mutate({
+      budget: newBudget,
+      budgetMonth: editMonth,
+      utcOffsetMinutes: -now.getTimezoneOffset(),
+    }, {
       onSuccess: (data) => {
         if (!data.success) {
           expenseAddErrorToast({ message: "Failed to update budget." });
@@ -69,10 +73,10 @@ export default function Header({ summary }) {
         }
 
         setNewBudget("");
-        setEditBudget(false);
+        setEditMonth(null);
       },
       onError: (error) => {
-        // 401/429/409 are already surfaced by the shared axios interceptor — avoid toasting a second time.
+        // The shared interceptor already handles 401, 429 and 409.
         const status = error.response?.status;
         if (status === 401 || status === 429 || status === 409) return;
         expenseAddErrorToast({ message: "Failed to update budget." });
@@ -111,7 +115,10 @@ export default function Header({ summary }) {
                   className="edit-budget-icon"
                   aria-label="Edit budget"
                   title={budgetStatus === "ready" ? "Edit Budget" : "Budget is loading"}
-                  onClick={() => setEditBudget(true)}
+                  onClick={() => {
+                    setNewBudget(totalBudget || "");
+                    setEditMonth(currentMonth);
+                  }}
                   disabled={budgetStatus !== "ready"}
                 >
                   <FaPen />
@@ -314,7 +321,7 @@ export default function Header({ summary }) {
       {editBudget && (
         <div
           className="edit-budget-overlay"
-          onClick={() => setEditBudget(false)}
+          onClick={() => setEditMonth(null)}
         >
           <div
             className="edit-budget-modal"
@@ -352,7 +359,7 @@ export default function Header({ summary }) {
                 <button
                   type="button"
                   className="cancel-btn"
-                  onClick={() => setEditBudget(false)}
+                  onClick={() => setEditMonth(null)}
                 >
                   Cancel
                 </button>

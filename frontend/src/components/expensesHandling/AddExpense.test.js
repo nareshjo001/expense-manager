@@ -1,26 +1,24 @@
-// Phase C -- Expense Mutation Reliability, Recovery, and Idempotency.
 import React from "react";
 import { render, screen, fireEvent, act, waitFor } from "@testing-library/react";
 import AddExpense from "./AddExpense";
+import { useExpenseSearchQuery } from "../../hooks/queries/useExpenseSearchQuery";
 import { useAddExpenseMutation } from "../../hooks/mutations/useAddExpenseMutation";
 import { useUpdateExpenseMutation } from "../../hooks/mutations/useUpdateExpenseMutation";
 import { useSaveMerchantRuleMutation } from "../../hooks/mutations/useSaveMerchantRuleMutation";
 import { expenseAddSuccessToast, expenseAddErrorToast } from "../alertsEffects/toastMessages";
 import { queryClient } from "../../query/queryClient";
+import api from "../../api/axios";
+import { queryKeys } from "../../query/queryKeys";
 
-// Explicit factories (not bare jest.mock(path) auto-mocking) so Jest never
+jest.mock("../../hooks/queries/useExpenseSearchQuery", () => ({ useExpenseSearchQuery: jest.fn() }));
+jest.mock("../../api/axios", () => ({ post: jest.fn() }));
+
 jest.mock("../../hooks/mutations/useAddExpenseMutation", () => ({
   useAddExpenseMutation: jest.fn(),
 }));
 jest.mock("../../hooks/mutations/useUpdateExpenseMutation", () => ({
   useUpdateExpenseMutation: jest.fn(),
 }));
-// CAT-001-T05 -- unrelated to this file's own scenarios, but AddExpense.js
-// now imports this hook (which transitively pulls in the real axios
-// package); leaving it unmocked here breaks under CRA's pinned Jest 27
-// (no package.json "exports" support), since axios 1.11.x's "main" entry
-// is ESM-only. Mocked with a fixed default return so no test here needs to
-// know it exists.
 jest.mock("../../hooks/mutations/useSaveMerchantRuleMutation", () => ({
   useSaveMerchantRuleMutation: jest.fn(),
 }));
@@ -34,22 +32,22 @@ jest.mock("../../api/expenseApi", () => ({
   getExpenseEditData: jest.fn(),
 }));
 jest.mock("../../query/queryClient", () => ({
-  queryClient: { fetchQuery: jest.fn() },
+  queryClient: { fetchQuery: jest.fn(), invalidateQueries: jest.fn() },
 }));
 
-// CRA's default Jest config sets `resetMocks: true`, which wipes a
 beforeEach(() => {
+  useExpenseSearchQuery.mockReturnValue({ data: { data: [] } });
   queryClient.fetchQuery.mockResolvedValue({ data: null });
   useSaveMerchantRuleMutation.mockReturnValue({ mutate: jest.fn(), isPending: false });
 });
 
-// Fully hand-mocked (no jest.requireActual, no Router wrapper needed) --
 const mockNavigate = jest.fn();
+let mockReceiptState = null;
 jest.mock(
   "react-router-dom",
   () => ({
     useNavigate: () => mockNavigate,
-    useLocation: () => ({ state: null }),
+    useLocation: () => ({ state: mockReceiptState }),
   }),
   { virtual: true }
 );
@@ -59,7 +57,6 @@ afterEach(() => {
 });
 
 function fillRequiredFields({ name = "Tx" } = {}) {
-  // "Tx" is deliberately under the ML-prediction debounce effect's 3-char
   fireEvent.change(screen.getByLabelText(/name of the expense/i), { target: { value: name } });
   fireEvent.change(screen.getByLabelText(/category/i), { target: { value: "Food" } });
   fireEvent.change(screen.getByLabelText(/amount spent/i), { target: { value: "10" } });
@@ -76,6 +73,114 @@ function submitAndCaptureCallbacks(mockMutate, callIndex = 0) {
   return { payload, callbacks };
 }
 
+describe("New Year expense dates", () => {
+  const original = new Date(2027, 0, 1, 0, 1).toISOString();
+  const tea = { expenseName: "Tea", expenseAmount: 75, expenseCategory: "Food", expenseDate: original };
+  let update;
+  beforeEach(() => {
+    update = jest.fn();
+    useUpdateExpenseMutation.mockReturnValue({ mutate: update });
+    useAddExpenseMutation.mockReturnValue({ mutate: jest.fn() });
+  });
+  afterEach(() => { mockReceiptState = null; });
+
+  it.each([["2027-01-01", original], ["2027-01-02", "2027-01-02"]])(
+    "shows the local day and preserves the timestamp unless the user changes the date to %s",
+    async (selected, sent) => {
+      queryClient.fetchQuery.mockResolvedValue({ data: tea });
+      renderAddExpense({ enableEdit: true, expense_id: "tea" });
+      const date = await screen.findByDisplayValue("2027-01-01");
+      fireEvent.change(date, { target: { value: selected } });
+      fireEvent.change(screen.getByLabelText(/description/i), { target: { value: "note" } });
+      expect(submitAndCaptureCallbacks(update).payload.payload.expenseDate).toBe(sent);
+    }
+  );
+
+  it.each([["2027-01-01", true], ["2026-12-31", false]])(
+    "compares the receipt day %s with the local expense day",
+    (expenseDate, expected) => {
+      useExpenseSearchQuery.mockReturnValue({ data: { data: [tea] } });
+      mockReceiptState = { receiptData: { expenseName: "Cafe", expenseAmount: 75, expenseDate } };
+      renderAddExpense();
+      const warning = screen.queryByText(/possible duplicate expense detected/i);
+      expect(Boolean(warning)).toBe(expected);
+      expect(Boolean(screen.queryByText(/2027-01-01/, { selector: ".duplicate-detected-text" }))).toBe(expected);
+    }
+  );
+});
+
+describe("AddExpense receipt linking", () => {
+  let add;
+  beforeEach(() => {
+    mockReceiptState = { receiptData: {
+      receiptId: "receipt-1", expenseName: "Tx", expenseAmount: 10,
+      expenseCategory: "Food", expenseDate: "2026-01-15",
+    } };
+    add = jest.fn();
+    useAddExpenseMutation.mockReturnValue({ mutate: add });
+    useUpdateExpenseMutation.mockReturnValue({ mutate: jest.fn() });
+  });
+  afterEach(() => { mockReceiptState = null; });
+
+  function saveExpense(data = { _id: "expense-1" }) {
+    const { unmount } = renderAddExpense();
+    const { callbacks } = submitAndCaptureCallbacks(add);
+    act(() => {
+      callbacks.onSuccess({ success: true, data, replayed: true });
+      callbacks.onSettled();
+    });
+    return unmount;
+  }
+
+  it("waits for the link, then retries only that link after a lost response", async () => {
+    let rejectLink;
+    api.post.mockImplementationOnce(() => new Promise((resolve, reject) => { rejectLink = reject; }));
+    saveExpense();
+    expect(mockNavigate).not.toHaveBeenCalled();
+    expect(screen.getByText(/linking receipt/i)).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: /add expense/i })).not.toBeInTheDocument();
+    await act(async () => { rejectLink(new Error("response lost")); });
+    expect(screen.getByRole("alert")).toHaveTextContent(/expense saved/i);
+    expect(mockNavigate).not.toHaveBeenCalled();
+
+    api.post.mockResolvedValueOnce({ data: { success: true } });
+    fireEvent.click(screen.getByRole("button", { name: /retry link/i }));
+    await waitFor(() => expect(mockNavigate).toHaveBeenCalledWith("/", { replace: true }));
+    const link = ["/api/receipts/receipt-1/link", { expenseId: "expense-1" }, { timeout: 15000 }];
+    expect(api.post.mock.calls).toEqual([link, link]);
+    expect(add).toHaveBeenCalledTimes(1);
+    expect(queryClient.invalidateQueries).toHaveBeenCalledWith({ queryKey: queryKeys.receipts.detail("receipt-1") });
+    expect(queryClient.invalidateQueries).toHaveBeenCalledWith({ queryKey: queryKeys.receipts.lists() });
+  });
+
+  it("does not submit another expense when the receipt is already linked elsewhere", async () => {
+    api.post.mockRejectedValueOnce({ response: { data: { errorCode: "ALREADY_LINKED_TO_ANOTHER_EXPENSE" } } });
+    saveExpense();
+    expect(await screen.findByRole("alert")).toHaveTextContent(/another expense/i);
+    fireEvent.click(screen.getByRole("button", { name: /open receipts/i }));
+    expect(mockNavigate).toHaveBeenCalledWith("/receipts", { replace: true });
+    expect(add).toHaveBeenCalledTimes(1);
+  });
+
+  it("does not redirect the user back after they leave during a pending link", async () => {
+    let finish;
+    api.post.mockImplementationOnce(() => new Promise((resolve) => { finish = resolve; }));
+    const unmount = saveExpense();
+    unmount();
+    await act(async () => { finish({ data: { success: true } }); });
+    expect(mockNavigate).not.toHaveBeenCalled();
+    expect(add).toHaveBeenCalledTimes(1);
+  });
+
+  it("shows partial success if the saved expense ID is unavailable", async () => {
+    saveExpense({});
+    expect(await screen.findByRole("alert")).toHaveTextContent(/expense saved/i);
+    expect(screen.queryByRole("button", { name: /retry link/i })).not.toBeInTheDocument();
+    expect(api.post).not.toHaveBeenCalled();
+    expect(mockNavigate).not.toHaveBeenCalled();
+  });
+});
+
 describe("AddExpense -- stable add-attempt idempotency id", () => {
   let mockAddMutate;
 
@@ -85,12 +190,23 @@ describe("AddExpense -- stable add-attempt idempotency id", () => {
     useUpdateExpenseMutation.mockReturnValue({ mutate: jest.fn() });
   });
 
+  it("previews and submits the rounded expense, rejecting amounts that become zero", () => {
+    renderAddExpense();
+    fillRequiredFields();
+    const amount = screen.getByLabelText(/amount spent/i);
+    fireEvent.change(amount, { target: { value: "0.004" } });
+    fireEvent.submit(amount.form);
+    expect(mockAddMutate).not.toHaveBeenCalled();
+    fireEvent.change(amount, { target: { value: "1.005" } });
+    expect(screen.getByText(/will save as ₹1\.01/i)).toBeInTheDocument();
+    expect(submitAndCaptureCallbacks(mockAddMutate).payload.expenseAmount).toBe(1.01);
+  });
+
   it("reuses the same id across a retried submit while the form stays open (lost-response retry)", () => {
     renderAddExpense();
     fillRequiredFields();
 
     const first = submitAndCaptureCallbacks(mockAddMutate, 0);
-    // Simulate a lost response: no callback fired yet, user retries.
     fireEvent.submit(document.querySelector("form.add-expense"));
     const second = mockAddMutate.mock.calls[1][0];
 
@@ -102,8 +218,7 @@ describe("AddExpense -- stable add-attempt idempotency id", () => {
     fillRequiredFields();
     const first = submitAndCaptureCallbacks(mockAddMutate, 0);
 
-    // A new mutate function identity (as a fresh useMutation() call would
-    // produce) must not change the in-flight attempt's id.
+    // Simulate a new mutation callback after render.
     const newMockMutate = jest.fn();
     useAddExpenseMutation.mockReturnValue({ mutate: newMockMutate });
     rerender(<AddExpense isEdit={{ enableEdit: false, expense_id: "" }} setIsEdit={jest.fn()} />);
@@ -139,13 +254,11 @@ describe("AddExpense -- stable add-attempt idempotency id", () => {
     fillRequiredFields();
     const first = submitAndCaptureCallbacks(mockAddMutate, 0);
 
-    // Parent transitions into edit mode (e.g. user clicked "edit" on an
     await act(async () => {
       rerender(<AddExpense isEdit={{ enableEdit: true, expense_id: "some-expense-id" }} setIsEdit={jest.fn()} />);
     });
     await waitFor(() => expect(queryClient.fetchQuery).toHaveBeenCalled());
 
-    // Back to add mode for a new add.
     rerender(<AddExpense isEdit={{ enableEdit: false, expense_id: "" }} setIsEdit={jest.fn()} />);
     fillRequiredFields({ name: "Ta" });
     fireEvent.submit(document.querySelector("form.add-expense"));
@@ -183,7 +296,6 @@ describe("AddExpense -- committed success UX (synchronized vs pending)", () => {
     expect(expenseAddSuccessToast).toHaveBeenCalledWith(
       expect.objectContaining({ message: "Expense Created Successfully" })
     );
-    // Form was reset -- the name field is empty again.
     expect(screen.getByLabelText(/name of the expense/i).value).toBe("");
   });
 
@@ -202,7 +314,6 @@ describe("AddExpense -- committed success UX (synchronized vs pending)", () => {
       });
     });
 
-    // Same success path: navigated home, form reset.
     expect(mockNavigate).toHaveBeenCalledWith("/");
     expect(screen.getByLabelText(/name of the expense/i).value).toBe("");
 
@@ -252,7 +363,6 @@ describe("AddExpense -- genuine failure and idempotency-conflict UX", () => {
 
     expect(mockNavigate).not.toHaveBeenCalled();
     expect(expenseAddErrorToast).toHaveBeenCalledWith({ message: "Internal Server Error" });
-    // Form state preserved for correction -- not silently cleared.
     expect(screen.getByLabelText(/name of the expense/i).value).toBe("Failing entry");
   });
 
@@ -262,8 +372,6 @@ describe("AddExpense -- genuine failure and idempotency-conflict UX", () => {
     const { payload, callbacks } = submitAndCaptureCallbacks(mockAddMutate, 0);
 
     act(() => {
-      // 409 is already surfaced by the shared axios interceptor -- the
-      // component's own onError intentionally no-ops for it.
       callbacks.onError({ response: { status: 409, data: { errorCode: "IDEMPOTENCY_KEY_CONFLICT" } } });
     });
 
@@ -271,14 +379,11 @@ describe("AddExpense -- genuine failure and idempotency-conflict UX", () => {
     expect(expenseAddErrorToast).not.toHaveBeenCalled();
     expect(screen.getByLabelText(/name of the expense/i).value).toBe("Conflicting entry");
 
-    // Retrying after a conflict must not silently mint a new id behind the
-    // user's back -- the same id is reused until an explicit new attempt.
     fireEvent.submit(document.querySelector("form.add-expense"));
     expect(mockAddMutate.mock.calls[1][0].id).toBe(payload.id);
   });
 });
 
-// Category Normalization -- single implementation pass, required test
 describe("AddExpense -- Category Normalization: edit-load display and unknown-category submit", () => {
   beforeEach(() => {
     useAddExpenseMutation.mockReturnValue({ mutate: jest.fn() });
@@ -301,7 +406,6 @@ describe("AddExpense -- Category Normalization: edit-load display and unknown-ca
     });
     await waitFor(() => expect(queryClient.fetchQuery).toHaveBeenCalled());
 
-    // Same mechanical cleanup AddExpense.js's own submit-time
     await waitFor(() =>
       expect(screen.getByLabelText(/category/i).value).toBe("Medical Checkup")
     );

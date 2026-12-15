@@ -1,16 +1,14 @@
-// SIA financial query service -- the ONLY module SIA controllers may use.
 // NEVER calls into report.controller.js or report recovery.
 "use strict";
 
 const mongoose = require("mongoose");
 const { ExpenseModel, IncomeModel, BudgetModel } = require("../config/Schemas");
-// Round(x * 100) / 100 pattern.
+const { expenseTotalStages } = require("../utils/aggregationHelpers");
 const { roundMoney } = require("../utils/money");
-// Js, instead of this file's own MONTH_NAMES array.
 const { buildMonthKeyFromParts } = require("../utils/monthKeyNormalization");
 
 const MAX_CATEGORY_RESULTS = 20;
-const MAX_PERIOD_SPAN_DAYS = 366; // mirrors the 12-month history ceiling
+const MAX_PERIOD_SPAN_DAYS = 366;
 
 function toObjectId(userId) {
   if (userId instanceof mongoose.Types.ObjectId) return userId;
@@ -36,7 +34,6 @@ function withinHistoryCap(period) {
   return spanDays <= MAX_PERIOD_SPAN_DAYS;
 }
 
-// Escapes every regex metacharacter -- categoryFilter is always matched as
 function escapeRegExp(value) {
   return value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 }
@@ -49,16 +46,13 @@ function guardCommonInputs(userId, period) {
   return { ok: true, objectId };
 }
 
-// ---- expenses -----------------------------------------------------------
-
-// Aggregates-only total + count for the resolved period. Zero matching
 async function getExpenseTotal(userId, period) {
   const guard = guardCommonInputs(userId, period);
   if (!guard.ok) return { hasData: false, reasonCode: guard.reason, value: null, count: 0 };
 
   const rows = await ExpenseModel.aggregate([
     { $match: { userId: guard.objectId, expenseDate: { $gte: period.start, $lt: period.end } } },
-    { $group: { _id: null, total: { $sum: "$expenseAmount" }, count: { $sum: 1 } } },
+    ...expenseTotalStages(null, { count: true }),
   ]);
 
   const row = rows[0];
@@ -84,7 +78,6 @@ async function getDailySpendingAverage(userId, period) {
   return { hasData: true, value: roundMoney(average), spanDays };
 }
 
-// Bounded, aggregate-only per-category totals -- capped at
 async function getCategoryBreakdown(userId, period, { maxCategories = MAX_CATEGORY_RESULTS } = {}) {
   const guard = guardCommonInputs(userId, period);
   if (!guard.ok) return { hasData: false, reasonCode: guard.reason, categories: [] };
@@ -93,7 +86,7 @@ async function getCategoryBreakdown(userId, period, { maxCategories = MAX_CATEGO
 
   const rows = await ExpenseModel.aggregate([
     { $match: { userId: guard.objectId, expenseDate: { $gte: period.start, $lt: period.end } } },
-    { $group: { _id: "$expenseCategory", total: { $sum: "$expenseAmount" }, count: { $sum: 1 } } },
+    ...expenseTotalStages("$expenseCategory", { count: true }),
     { $sort: { total: -1 } },
     { $limit: boundedMax },
   ]);
@@ -115,7 +108,6 @@ async function getTopCategory(userId, period) {
   return { hasData: true, category: top };
 }
 
-// Category filter is always matched as a literal, case-insensitive, EXACT
 const { isValidCategoryFilter } = require("./queryPlan");
 
 async function getCategoryTotal(userId, period, categoryFilter) {
@@ -134,7 +126,7 @@ async function getCategoryTotal(userId, period, categoryFilter) {
         expenseCategory: exactPattern,
       },
     },
-    { $group: { _id: null, total: { $sum: "$expenseAmount" }, count: { $sum: 1 } } },
+    ...expenseTotalStages(null, { count: true }),
   ]);
 
   const row = rows[0];
@@ -144,8 +136,6 @@ async function getCategoryTotal(userId, period, categoryFilter) {
     count: row ? row.count : 0,
   };
 }
-
-// ---- income ---------------------------------------------------------
 
 async function getIncomeTotal(userId, period) {
   const guard = guardCommonInputs(userId, period);
@@ -169,8 +159,6 @@ async function getIncomeCount(userId, period) {
   return { hasData: result.hasData, value: result.count, reasonCode: result.reasonCode };
 }
 
-// NET_CASH_FLOW = income total - expense total for the SAME resolved
-// period. Deliberately never called "savings" anywhere in this codebase.
 async function getNetCashFlow(userId, period) {
   const guard = guardCommonInputs(userId, period);
   if (!guard.ok) return { hasData: false, reasonCode: guard.reason, value: null };
@@ -188,14 +176,10 @@ async function getNetCashFlow(userId, period) {
   };
 }
 
-// ---- budget -----------------------------------------------------------
-
-// budgetSchema.month is a free-form "MMM YYYY" string keyed to a single
 function monthKeyFromZonedYearMonth(year, month) {
   return buildMonthKeyFromParts(year, month);
 }
 
-// Real "no budget configured" vs "0 spent" distinction lives here: a
 async function getBudgetSnapshot(userId, { year, month }) {
   const objectId = toObjectId(userId);
   if (!objectId) return { hasData: false, reasonCode: "INVALID_USER_ID" };
@@ -326,13 +310,10 @@ async function getTrendSeries(userId, period, { timeZone } = {}) {
         expenseDate: { $gte: period.start, $lt: period.end },
       },
     },
-    {
-      $group: {
-        _id: { $dateToString: { date: "$expenseDate", format: "%Y-%m", timezone: timeZone } },
-        total: { $sum: "$expenseAmount" },
-        count: { $sum: 1 },
-      },
-    },
+    ...expenseTotalStages(
+      { $dateToString: { date: "$expenseDate", format: "%Y-%m", timezone: timeZone } },
+      { count: true }
+    ),
     {
       $sort: { "_id.year": 1, "_id.month": 1 },
     },
@@ -375,7 +356,6 @@ async function getTrendSeries(userId, period, { timeZone } = {}) {
   };
 }
 
-// V2-query execution boundary. This deliberately composes the existing
 async function executeFinancialQuery({ userId, query, period, budgetYearMonth, comparisonPeriod, timeZone } = {}) {
   if (!query || typeof query !== "object" || Array.isArray(query) || typeof query.metric !== "string") {
     return { hasData: false, reasonCode: "INVALID_QUERY" };

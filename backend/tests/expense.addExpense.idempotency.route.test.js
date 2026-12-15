@@ -1,4 +1,3 @@
-// Phase C.2, requirement 6 -- REAL route-level idempotency replay/conflict
 "use strict";
 
 const jwt = require("jsonwebtoken");
@@ -48,13 +47,11 @@ const SYNCHRONIZED_RESULT = {
   recoveryPending: false,
 };
 
-// A stateful, in-memory stand-in for config/Schemas.js's real ExpenseModel
 function makeExpenseModel() {
-  const store = new Map(); // key: `${userId}:${id}` -> plain stored doc
-  const perKeyChain = new Map(); // key -> promise chain, serializes concurrent save() calls per key
+  const store = new Map();
+  const perKeyChain = new Map();
   let idCounter = 0;
 
-  // Deterministic concurrency control (never a real sleep/timer): when
   let saveGate = null;
   let findOneCallCount = 0;
 
@@ -71,7 +68,6 @@ function makeExpenseModel() {
 
       const key = `${this.userId}:${this.id}`;
 
-      // Serialize concurrent save() calls for the SAME key through a
       const previous = perKeyChain.get(key) || Promise.resolve();
       let release;
       const ownTurn = new Promise((resolve) => {
@@ -171,7 +167,6 @@ function loadApp() {
     getCache: jest.fn(async () => null),
   }));
 
-  // Recurring-state authority remediation -- addexpense.js's replay path
   jest.doMock(RECURRING_MODEL_PATH, () => ({
     RecurringExpenseModel: { find: () => ({ lean: async () => [] }) },
   }));
@@ -188,8 +183,7 @@ function loadApp() {
   };
 }
 
-// expenseDescription is always non-empty so the (unmocked, real) axios ML
-// description call in addexpense.js is never reached.
+// Provide a description to avoid a real model call.
 const validAddPayload = (overrides = {}) => ({
   id: "add-1",
   expenseName: "Coffee",
@@ -207,6 +201,21 @@ const postAdd = (app, userId, payload) =>
     .send(payload);
 
 describe("POST /expense/add-expense -- real route-level idempotency (Phase C.2, requirement 6)", () => {
+  it("saves half-paise ties once and replays the same displayed amount", async () => {
+    const { app, ExpenseModelMock } = loadApp();
+    const post = (expenseAmount) => postAdd(app, USER_ID, validAddPayload({ expenseAmount }));
+    expect((await post("1.005")).status).toBe(201);
+    expect([...ExpenseModelMock.__store.values()][0].expenseAmount).toBe(1.01);
+    expect((await post(1.01)).body.replayed).toBe(true);
+    expect((await post(1.004)).status).toBe(409);
+  });
+
+  it("refuses a positive value that rounds to zero before writing", async () => {
+    const { app, ExpenseModelMock } = loadApp();
+    expect((await postAdd(app, USER_ID, validAddPayload({ expenseAmount: 0.004 }))).status).toBe(400);
+    expect(ExpenseModelMock.__store.size).toBe(0);
+  });
+
   it("1. first add succeeds and persists exactly one document", async () => {
     const { app, ExpenseModelMock, synchronizeAfterMutationMock } = loadApp();
 
@@ -227,7 +236,6 @@ describe("POST /expense/add-expense -- real route-level idempotency (Phase C.2, 
     expect(first.body.replayed).toBe(false);
     expect(ExpenseModelMock.__store.size).toBe(1);
 
-    // Same economic identity (name/category/amount/date), differing only in
     const replay = await postAdd(
       app,
       USER_ID,
@@ -237,7 +245,6 @@ describe("POST /expense/add-expense -- real route-level idempotency (Phase C.2, 
     expect(replay.status).toBe(201);
     expect(replay.body.success).toBe(true);
     expect(replay.body.replayed).toBe(true);
-    // Only one document ever exists for this user+id.
     expect(ExpenseModelMock.__store.size).toBe(1);
     const stored = ExpenseModelMock.__store.get(`${USER_ID}:replay-1`);
     expect(stored.expenseName).toBe("Coffee");
@@ -260,12 +267,10 @@ describe("POST /expense/add-expense -- real route-level idempotency (Phase C.2, 
     expect(conflict.status).toBe(409);
     expect(conflict.body.success).toBe(false);
     expect(conflict.body.errorCode).toBe("IDEMPOTENCY_KEY_CONFLICT");
-    // Exactly one document, completely unmutated by the conflicting attempt.
     expect(ExpenseModelMock.__store.size).toBe(1);
     const stored = ExpenseModelMock.__store.get(`${USER_ID}:conflict-1`);
     expect(stored.expenseAmount).toBe(5.5);
     expect(stored._id).toBe(first.body.data._id);
-    // No extra derived-data synchronization for a rejected conflict.
     expect(synchronizeAfterMutationMock).not.toHaveBeenCalled();
   });
 
@@ -280,7 +285,6 @@ describe("POST /expense/add-expense -- real route-level idempotency (Phase C.2, 
     expect(second.status).toBe(201);
     expect(second.body.replayed).toBe(false);
 
-    // Two independent documents -- ownership-scoped, never cross-user.
     expect(ExpenseModelMock.__store.size).toBe(2);
     expect(ExpenseModelMock.__store.has(`${USER_ID}:shared-id`)).toBe(true);
     expect(ExpenseModelMock.__store.has(`${OTHER_USER_ID}:shared-id`)).toBe(true);
@@ -288,7 +292,6 @@ describe("POST /expense/add-expense -- real route-level idempotency (Phase C.2, 
 
   it("7a. a genuine concurrent E11000 race (same id, same payload) resolves as exactly one commit + one replay, never two documents", async () => {
     const { app, ExpenseModelMock } = loadApp();
-    // Both requests' pre-write idempotency check must run before either
     ExpenseModelMock.__armConcurrentSaveGate(2);
 
     const payload = validAddPayload({ id: "race-same-payload" });
@@ -302,11 +305,8 @@ describe("POST /expense/add-expense -- real route-level idempotency (Phase C.2, 
     expect(responses.every((r) => r.body.success === true)).toBe(true);
 
     const replayedFlags = responses.map((r) => r.body.replayed).sort();
-    // Exactly one genuine commit, one reconciled replay.
     expect(replayedFlags).toEqual([false, true]);
 
-    // The real unique index (simulated here) never allows two documents to
-    // exist for the same { userId, id }.
     expect(ExpenseModelMock.__store.size).toBe(1);
   });
 
@@ -321,8 +321,6 @@ describe("POST /expense/add-expense -- real route-level idempotency (Phase C.2, 
 
     const responses = [resA, resB];
     const statuses = responses.map((r) => r.status).sort();
-    // One genuine commit (201), one rejected as a conflict (409) -- never
-    // two silently-created documents, and never a 500.
     expect(statuses).toEqual([201, 409]);
 
     const conflictRes = responses.find((r) => r.status === 409);
@@ -330,7 +328,6 @@ describe("POST /expense/add-expense -- real route-level idempotency (Phase C.2, 
 
     expect(ExpenseModelMock.__store.size).toBe(1);
     const stored = ExpenseModelMock.__store.get(`${USER_ID}:race-conflict`);
-    // The stored document belongs to whichever request actually won the
     expect([5.5, 999]).toContain(stored.expenseAmount);
   });
 });

@@ -31,20 +31,17 @@ import {
   FaRegCalendarAlt,
 } from "react-icons/fa";
 
-// REC-002-T05 -- manage every recurring definition regardless of status:
-// pause/resume/end, and edit the definition's own future-affecting fields.
-//
-// Deliberately separate from UpcomingRecurring.js (REC-003), which only
-// ever shows OCCURRENCES of ACTIVE definitions -- a paused or ended
-// definition produces none, so it has nowhere to appear there. This is the
-// one place a paused definition is visible at all, and the only place it
-// can be resumed.
-
 const STATUS_LABEL = {
   active: "Active",
   paused: "Paused",
   ended: "Ended",
 };
+
+function nextPaymentLabel(definition) {
+  const { nextPaymentDay, nextDueDate } = definition;
+  if (nextPaymentDay === null) return "No further payments";
+  return `Next due ${formatDate(nextPaymentDay ?? nextDueDate) || "—"}`;
+}
 
 function formatDate(value) {
   if (!value) return null;
@@ -55,7 +52,6 @@ function formatDate(value) {
   }
 }
 
-// Maps recurring expense name and category to visual icon
 const getRecurringIcon = (name = "", category = "") => {
   const combined = `${name} ${category}`.trim().toLowerCase();
   if (
@@ -183,9 +179,9 @@ function EditForm({ definition, onCancel, onSave, isSaving }) {
   const [expenseAmount, setExpenseAmount] = useState(
     definition.expenseAmount != null ? String(definition.expenseAmount) : ""
   );
-  const [nextDueDate, setNextDueDate] = useState(
-    definition.nextDueDate ? definition.nextDueDate.slice(0, 10) : ""
-  );
+  const scheduledDay = definition.nextDueDate?.slice(0, 10) || "";
+  const [draftDueDate, setDraftDueDate] = useState(null);
+  const nextDueDate = draftDueDate ?? scheduledDay;
   const [endDate, setEndDate] = useState(definition.endDate ? definition.endDate.slice(0, 10) : "");
 
   const handleSubmit = (e) => {
@@ -194,12 +190,10 @@ function EditForm({ definition, onCancel, onSave, isSaving }) {
       expenseName: expenseName.trim(),
       expenseCategory: expenseCategory.trim(),
       expenseAmount: Number(expenseAmount),
-      nextDueDate: nextDueDate ? new Date(nextDueDate).toISOString() : undefined,
-      // An explicit null clears a previously-set endDate -- a blank field is
-      // ambiguous between "unchanged" and "clear", so an untouched blank
-      // field that started blank is simply omitted (undefined), while a
-      // field the user emptied out on a definition that HAD an endDate is
-      // sent as null.
+      ...(nextDueDate && nextDueDate !== scheduledDay
+        ? { nextDueDate: new Date(nextDueDate).toISOString() }
+        : {}),
+      // Send null to clear an existing end date.
       endDate: endDate ? new Date(endDate).toISOString() : definition.endDate ? null : undefined,
     };
     onSave(updates);
@@ -249,7 +243,7 @@ function EditForm({ definition, onCancel, onSave, isSaving }) {
             id={`rec-edit-next-due-${definition.id}`}
             type="date"
             value={nextDueDate}
-            onChange={(e) => setNextDueDate(e.target.value)}
+            onChange={(e) => setDraftDueDate(e.target.value === scheduledDay ? null : e.target.value)}
             required
           />
         </div>
@@ -416,7 +410,7 @@ const RecurringManagement = () => {
                             <FaRegCalendarAlt className="recurring-mgmt-calendar-icon" aria-hidden="true" />
                             {definition.status === "ended"
                               ? `Ended ${formatDate(definition.endedAt) || ""}`
-                              : `Next due ${formatDate(definition.nextDueDate) || "—"}`}
+                              : nextPaymentLabel(definition)}
                             {definition.endDate && definition.status !== "ended"
                               ? ` · Ends ${formatDate(definition.endDate)}`
                               : ""}

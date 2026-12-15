@@ -1,11 +1,11 @@
-// Forecast input aggregation boundary -- the only module that reads transaction-level fields (expenseDate, expenseAmount) off a raw expense pool; it converts them into a bounded, aggregate-only series before anything reaches forecastAnalyzer.js, which has no code path reading individual transaction fields. Pure, deterministic, non-mutating, no DB/Redis/HTTP calls.
 "use strict";
+
+const { calendarParts, dayLabel, startOfMonth } = require("../utils/appCalendar");
 
 const { forecast: RULES } = require("./analyzers/scores/forecastRules");
 const { normalizeCategoryForGrouping } = require("../utils/categoryNormalization");
 
 const toFiniteAmount = (value) => {
-  // Number(Object.create(null)) and similar valueOf/toString-less objects throw a TypeError rather than returning NaN -- caught so one malformed record can't crash aggregation.
   let num;
   try {
     num = Number(value);
@@ -20,24 +20,19 @@ const parseDate = (value) => {
   return Number.isNaN(date.getTime()) ? null : date;
 };
 
-// DAT-001-T03 -- shared with every other money-rounding call site via
-// backend/utils/money.js, instead of an independently redefined helper.
 const { roundMoney: round2 } = require("../utils/money");
 
-// `YYYY-M` bucket key from a Date's local calendar fields -- matches this repository's established local-time convention.
-const monthKeyOf = (date) => `${date.getFullYear()}-${date.getMonth()}`;
+const monthKeyOf = (date) => {
+  const { year, month } = calendarParts(date);
+  return `${year}-${month - 1}`;
+};
 
-/* Builds the bounded, aggregate-only completed-month series forecasting consumes. Malformed records are silently skipped, never thrown. The current in-progress month is never included. A month with a recorded expense total of exactly 0 still appears as an explicit entry; a month with NO recorded expenses at all has no entry (genuinely absent from history, not zero-filled) -- these two cases are indistinguishable from stored data alone, so this module only counts months it has direct evidence for. */
 function buildCompletedMonthSeries(expensePool, monthStart) {
   if (!(monthStart instanceof Date) || Number.isNaN(monthStart.getTime())) {
     return [];
   }
 
-  const earliestAllowed = new Date(
-    monthStart.getFullYear(),
-    monthStart.getMonth() - RULES.maxHistoryMonths,
-    1
-  );
+  const earliestAllowed = startOfMonth(monthStart, -RULES.maxHistoryMonths);
 
   const totalsByKey = new Map();
   const source = Array.isArray(expensePool) ? expensePool : [];
@@ -47,7 +42,7 @@ function buildCompletedMonthSeries(expensePool, monthStart) {
 
     const date = parseDate(record.expenseDate);
     if (!date) continue;
-    if (date < earliestAllowed || date >= monthStart) continue; // strictly complete months only
+    if (date < earliestAllowed || date >= monthStart) continue;
 
     const amount = toFiniteAmount(record.expenseAmount);
     if (amount === null) continue;
@@ -58,7 +53,7 @@ function buildCompletedMonthSeries(expensePool, monthStart) {
 
   const series = [];
   for (let i = RULES.maxHistoryMonths; i >= 1; i -= 1) {
-    const bucketDate = new Date(monthStart.getFullYear(), monthStart.getMonth() - i, 1);
+    const bucketDate = startOfMonth(monthStart, -i);
     const key = monthKeyOf(bucketDate);
     if (totalsByKey.has(key)) {
       series.push({ monthKey: key, totalAmount: round2(totalsByKey.get(key)) });
@@ -68,7 +63,6 @@ function buildCompletedMonthSeries(expensePool, monthStart) {
   return series;
 }
 
-// Aggregate scalar total for the current in-progress month -- a single number, never the raw record array, so it never crosses the forecastAnalyzer.js boundary as transaction-shaped data.
 function computeCurrentPartialMonthTotal(currentMonthExpenses) {
   const source = Array.isArray(currentMonthExpenses) ? currentMonthExpenses : [];
   const total = source.reduce((sum, record) => {
@@ -79,19 +73,13 @@ function computeCurrentPartialMonthTotal(currentMonthExpenses) {
   return round2(total);
 }
 
-/* Per-category equivalent of buildCompletedMonthSeries() -- the only place transaction-level `expenseCategory` is read for forecasting, emitting aggregate-only entries. Categories are discovered entirely from the data (no fixed list); the grouping key is the shared normalizer's output (utils/categoryNormalization.js), so case/whitespace/alias variants of the same category ("Food"/"food", "Medical"/"Health") merge into one entry instead of fragmenting the trend fit. A record with a missing/blank category groups under the explicit `Uncategorized` marker rather than being skipped, so category amounts still sum to the published total. Every category is aligned against the canonical completed-month timeline buildCompletedMonthSeries() emits: a month on that timeline with nothing recorded for this category becomes an explicit 0 rather than a gap, which is what prevents an intermittent category's sparse history from over-predicting its trend. */
 function buildCompletedMonthCategorySeries(expensePool, monthStart) {
   if (!(monthStart instanceof Date) || Number.isNaN(monthStart.getTime())) {
     return [];
   }
 
-  const earliestAllowed = new Date(
-    monthStart.getFullYear(),
-    monthStart.getMonth() - RULES.maxHistoryMonths,
-    1
-  );
+  const earliestAllowed = startOfMonth(monthStart, -RULES.maxHistoryMonths);
 
-  // category -> (monthKey -> total)
   const byCategory = new Map();
   const source = Array.isArray(expensePool) ? expensePool : [];
 
@@ -105,7 +93,6 @@ function buildCompletedMonthCategorySeries(expensePool, monthStart) {
     const amount = toFiniteAmount(record.expenseAmount);
     if (amount === null) continue;
 
-    // Computed only for records that survive the guards above; never returns null/empty, so every record that reaches the total also reaches exactly one category bucket.
     const category = normalizeCategoryForGrouping(record.expenseCategory);
 
     const key = monthKeyOf(date);
@@ -114,7 +101,6 @@ function buildCompletedMonthCategorySeries(expensePool, monthStart) {
     months.set(key, (months.get(key) ?? 0) + amount);
   }
 
-  // Canonical completed-month timeline, derived by calling buildCompletedMonthSeries() rather than re-deriving the rule here, so the two can never disagree about which months are eligible.
   const canonicalMonthKeys = buildCompletedMonthSeries(expensePool, monthStart).map(
     (point) => point.monthKey
   );
@@ -122,7 +108,7 @@ function buildCompletedMonthCategorySeries(expensePool, monthStart) {
   return [...byCategory.entries()]
     .map(([category, months]) => ({
       category,
-      // Aligned against every canonical month: a month with nothing recorded becomes an explicit 0, so an intermittent category is evaluated over its true timeline, not just the months it appeared in.
+      // Keep every category aligned to the same calendar months.
       monthlySeries: canonicalMonthKeys.map((key) => ({
         monthKey: key,
         totalAmount: months.has(key) ? round2(months.get(key)) : 0,
@@ -132,17 +118,12 @@ function buildCompletedMonthCategorySeries(expensePool, monthStart) {
     .sort((a, b) => (a.category < b.category ? -1 : a.category > b.category ? 1 : 0));
 }
 
-// Count of distinct calendar days with at least one valid expense in the completed-month window -- a single scalar for the forecast's data-quality summary, never a date list. Counts days with recorded activity, not calendar span (12 days spread across 6 months is 12 active days, not ~180).
 function countActiveDays(expensePool, monthStart) {
   if (!(monthStart instanceof Date) || Number.isNaN(monthStart.getTime())) {
     return 0;
   }
 
-  const earliestAllowed = new Date(
-    monthStart.getFullYear(),
-    monthStart.getMonth() - RULES.maxHistoryMonths,
-    1
-  );
+  const earliestAllowed = startOfMonth(monthStart, -RULES.maxHistoryMonths);
 
   const days = new Set();
   const source = Array.isArray(expensePool) ? expensePool : [];
@@ -156,7 +137,7 @@ function countActiveDays(expensePool, monthStart) {
 
     if (toFiniteAmount(record.expenseAmount) === null) continue;
 
-    days.add(`${date.getFullYear()}-${date.getMonth()}-${date.getDate()}`);
+    days.add(dayLabel(date));
   }
 
   return days.size;

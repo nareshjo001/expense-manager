@@ -1,6 +1,7 @@
 import React, { useState, useEffect, useMemo, useRef } from "react";
 import { useNavigate } from "react-router-dom";
-import { useExpenseSearchQuery } from "../../hooks/queries/useExpenseSearchQuery";
+import { expenseCalendarDay } from "../../utils/expenseCalendarDay";
+import { useReceiptExpenseSearch } from "../../hooks/queries/useReceiptExpenseSearch";
 import { format as formatDate, parseISO } from "date-fns";
 import {
   FiArrowLeft,
@@ -221,24 +222,18 @@ const ReceiptDetail = ({ receiptId, onBack }) => {
     };
   }, []);
 
-  const targetDate = fields.expenseDate ? new Date(fields.expenseDate) : new Date();
-  const validTarget = !Number.isNaN(targetDate.getTime()) ? targetDate : new Date();
-  const startDate = new Date(validTarget.getTime() - 45 * 24 * 60 * 60 * 1000).toISOString().split("T")[0];
-  const endDate = new Date(validTarget.getTime() + 14 * 24 * 60 * 60 * 1000).toISOString().split("T")[0];
-
-  const expenseSearchQuery = useExpenseSearchQuery(
-    startDate,
-    endDate,
-    { limit: 50 },
-    Boolean(receiptId && !receipt?.linkedExpenseId)
-  );
+  const expenseSearchQuery = useReceiptExpenseSearch(expenseCalendarDay(fields.expenseDate), {
+    lookbackDays: 45,
+    limit: 50,
+    enabled: Boolean(receiptId && receipt && !receipt.linkedExpenseId),
+  });
   const candidateExpenses = useMemo(() => expenseSearchQuery.data?.data || [], [expenseSearchQuery.data?.data]);
 
   const bestMatch = useMemo(() => {
     if (!candidateExpenses || candidateExpenses.length === 0) return null;
     const receiptAmount = typeof fields.expenseAmount === "number" ? fields.expenseAmount : null;
     const receiptName = (fields.expenseName || "").trim().toLowerCase();
-    const receiptDateStr = fields.expenseDate ? fields.expenseDate.split("T")[0] : "";
+    const receiptDateStr = expenseCalendarDay(fields.expenseDate);
 
     if (receiptAmount === null && !receiptName) return null;
 
@@ -249,7 +244,7 @@ const ReceiptDetail = ({ receiptId, onBack }) => {
       let score = 0;
       const expAmount = typeof exp.expenseAmount === "number" ? exp.expenseAmount : null;
       const expName = (exp.expenseName || "").trim().toLowerCase();
-      const expDateStr = exp.expenseDate ? exp.expenseDate.split("T")[0] : "";
+      const expDateStr = expenseCalendarDay(exp.expenseDate);
 
       if (receiptAmount !== null && expAmount !== null) {
         if (Math.abs(expAmount - receiptAmount) < 0.01) {
@@ -363,7 +358,7 @@ const ReceiptDetail = ({ receiptId, onBack }) => {
         receiptData: {
           expenseName: fields.expenseName || "",
           expenseAmount: typeof fields.expenseAmount === "number" ? fields.expenseAmount : "",
-          expenseDate: fields.expenseDate ? fields.expenseDate.split("T")[0] : "",
+          expenseDate: expenseCalendarDay(fields.expenseDate),
           expenseCategory: fields.expenseCategory || "",
           receiptId: receipt?.id || receiptId,
         },
@@ -806,7 +801,7 @@ const ReceiptDetail = ({ receiptId, onBack }) => {
                         <div className="receipt-suggested-match-details">
                           <div className="suggested-match-name">{bestMatch.expenseName}</div>
                           <div className="suggested-match-meta">
-                            {formatMoney(bestMatch.expenseAmount)} · {bestMatch.expenseDate?.split("T")[0]} · {bestMatch.expenseCategory}
+                            {formatMoney(bestMatch.expenseAmount)} · {expenseCalendarDay(bestMatch.expenseDate)} · {bestMatch.expenseCategory}
                           </div>
                         </div>
                         <button
@@ -880,7 +875,7 @@ const ReceiptDetail = ({ receiptId, onBack }) => {
                                       <div className="picker-item-left">
                                         <span className="picker-item-name">{exp.expenseName}</span>
                                         <span className="picker-item-meta">
-                                          {exp.expenseCategory} · {exp.expenseDate?.split("T")[0]}
+                                          {exp.expenseCategory} · {expenseCalendarDay(exp.expenseDate)}
                                         </span>
                                       </div>
                                       <span className="picker-item-amount">{formatMoney(exp.expenseAmount)}</span>

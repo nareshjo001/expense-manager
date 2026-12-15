@@ -1,9 +1,9 @@
-// Builds the sanitized, authenticated-user financial report sent to SIA.
 "use strict";
 
 const reportService = require("../Services/reportService");
 const financialQueryService = require("./financialQueryService");
-const { resolvePeriod } = require("./periodResolver");
+const { resolvePeriod, getZonedYMD } = require("./periodResolver");
+const config = require("./config");
 
 const REPORT_KEYS = Object.freeze([
   "summary",
@@ -21,7 +21,6 @@ const MAX_ARRAY_ITEMS = 10;
 const MAX_OBJECT_KEYS = 25;
 const MAX_STRING_LENGTH = 500;
 const MAX_ANALYTICS_SERIALIZED_CHARS = 16000;
-// Expensedescription added: the generic "description" token only matches at a snake_case-style boundary ("^|_"), so it never anchored inside the camelCase field expenseDescription the way expensename/expensedate/expenseid already do as their own literal compound tokens.
 const FORBIDDEN_KEY_PATTERN = /(?:^|_)(?:id|userid|user|_id|expenseid|transactionid|merchant|description|expensedescription|receipt|expensename|expensedate|name|title|details|note|narration)(?:$|_)/i;
 
 function isPlainObject(value) {
@@ -46,7 +45,9 @@ function copySafe(value, depth = 0) {
 }
 
 async function buildFinancialSnapshot(userId, { now, timeZone } = {}) {
-  const currentMonth = resolvePeriod({ type: "CURRENT_MONTH" }, { now, timeZone });
+  const clock = now instanceof Date && Number.isFinite(now.getTime()) ? now : new Date();
+  const zone = timeZone || config.appTimeZone;
+  const currentMonth = resolvePeriod({ type: "CURRENT_MONTH" }, { now: clock, timeZone: zone });
   if (!currentMonth.ok) return { ok: false, reasonCode: "CURRENT_PERIOD_UNAVAILABLE" };
 
   let report;
@@ -58,6 +59,18 @@ async function buildFinancialSnapshot(userId, { now, timeZone } = {}) {
       financialQueryService.getIncomeTotal(userId, currentMonth),
       financialQueryService.getIncomeBreakdown(userId, currentMonth),
     ]);
+
+    // SIA and analytics can cross midnight at different times.
+    const { year, month, day } = getZonedYMD(clock, zone);
+    const period = report?.metadata?.reportPeriod;
+    const timestamp = Date.parse(report?.metadata?.generatedAt);
+    const generated = Number.isFinite(timestamp) ? getZonedYMD(new Date(timestamp), zone) : null;
+    if (period?.year !== year || period.month !== month ||
+        generated?.year !== year || generated.month !== month || generated.day !== day) {
+      const total = await financialQueryService.getExpenseTotal(userId, currentMonth);
+      if (!total?.hasData) return { ok: false, reasonCode: "SNAPSHOT_UNAVAILABLE" };
+      report = { summary: { totalSpent: total.value, transactionCount: total.count } };
+    }
   } catch (_err) {
     return { ok: false, reasonCode: "SNAPSHOT_UNAVAILABLE" };
   }

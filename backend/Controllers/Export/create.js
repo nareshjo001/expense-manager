@@ -1,34 +1,15 @@
 "use strict";
 
-// DAT-004-T04 -- POST /api/export. Thin HTTP wrapper around
-// exportRequestService.createExportRequest -- request-shape validation
-// and status-code mapping live here, matching
-// Controllers/RecurringExpenses/lifecycle.js's own split between "thin
-// controller, service owns the rules".
 const { createExportRequest, ERROR_CODES } = require("../../Services/ExportServices/exportRequestService");
+const { parseDateRange } = require("../../utils/calendarDateRange");
 const { MAX_EXPORT_ROWS } = require("../../utils/exportTypes");
 
-// Maps a thrown service error's `.code` to a response message. One place
-// for this so it can't drift out of sync with exportRequestService.js's
-// own ERROR_CODES.
 const ERROR_MESSAGES = {
   [ERROR_CODES.INVALID_DOMAIN]: "domain must be one of: expenses, income, budgets, all",
   [ERROR_CODES.INVALID_FORMAT]: "format must be one of: csv, json",
   [ERROR_CODES.INVALID_COMBINATION]: 'domain "all" can only be exported as json',
   [ERROR_CODES.TOO_MANY_ROWS]: `Requested export exceeds the maximum of ${MAX_EXPORT_ROWS} rows. Narrow the date range and try again.`,
 };
-
-// Parses an optional date-range bound from the request body. Returns
-// `undefined` when the field was not provided at all (so the service's
-// "no bound" behavior is preserved), `null` on an invalid/unparseable
-// value so the caller can 400 rather than silently passing an Invalid
-// Date through to a Mongo query.
-function parseOptionalDate(value) {
-  if (value === undefined || value === null || value === "") return undefined;
-  const date = new Date(value);
-  if (Number.isNaN(date.getTime())) return null;
-  return date;
-}
 
 const createExport = async (req, res) => {
   try {
@@ -43,8 +24,7 @@ const createExport = async (req, res) => {
       });
     }
 
-    const dateFrom = parseOptionalDate(body.dateFrom);
-    const dateTo = parseOptionalDate(body.dateTo);
+    const { dateFrom, dateTo, calendarTimeZone } = parseDateRange(body.dateFrom, body.dateTo);
     if (dateFrom === null || dateTo === null) {
       return res.status(400).json({
         message: "dateFrom and dateTo must be valid dates when provided",
@@ -70,7 +50,7 @@ const createExport = async (req, res) => {
       }
     }
 
-    const result = await createExportRequest({ userId: req.userId, domain, format, dateFrom, dateTo });
+    const result = await createExportRequest({ userId: req.userId, domain, format, dateFrom, dateTo, calendarTimeZone });
 
     if (result.mode === "sync") {
       res.setHeader("Content-Type", result.contentType);
@@ -78,7 +58,6 @@ const createExport = async (req, res) => {
       return res.status(200).send(result.content);
     }
 
-    // mode === "queued"
     return res.status(202).json({
       message: "Export queued",
       success: true,

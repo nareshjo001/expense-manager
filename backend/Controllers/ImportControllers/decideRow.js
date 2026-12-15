@@ -14,13 +14,14 @@ const decideImportRowController = async (req, res) => {
       return res.status(404).json({ success: false, message: "Import session not found.", errorCode: ERROR_CODES.NOT_FOUND });
     }
 
-    const { decision } = req.body || {};
+    const { decision, category } = req.body || {};
 
     const data = await decideImportRow({
       userId: req.userId,
       sessionId: id,
       rowIndex: Number(rowIndex),
       decision,
+      category,
     });
     return res.status(200).json({ success: true, data });
   } catch (err) {
@@ -32,6 +33,11 @@ const decideImportRowController = async (req, res) => {
     }
     if (err && err.code === ERROR_CODES.ROW_NOT_FOUND) {
       return res.status(404).json({ success: false, message: err.message, errorCode: err.code });
+    }
+    if (err && err.code === ERROR_CODES.INVALID_ROW) {
+      return res.status(400).json({
+        success: false, message: err.message, errorCode: err.code, validationErrors: err.validationErrors,
+      });
     }
     if (err && err.code === ERROR_CODES.INVALID_DECISION) {
       return res.status(400).json({ success: false, message: err.message, errorCode: err.code });

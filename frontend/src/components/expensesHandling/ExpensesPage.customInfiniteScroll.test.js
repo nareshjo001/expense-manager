@@ -1,8 +1,3 @@
-// EXP-003-T05 -- custom-date-range mode now drives its list from
-// useInfiniteExpensesQuery (network-paged) instead of a single, fully-
-// fetched array windowed client-side. ExpensesPage.test.js already covers
-// the client-windowed (last-week) path; this file is dedicated to the
-// infinite-query path only.
 import React from "react";
 import { render, screen, cleanup, act, fireEvent } from "@testing-library/react";
 import ExpensesPage from "./ExpensesPage";
@@ -34,16 +29,8 @@ jest.mock("../contexts/ai-contexts/ExpenseInsightsContext", () => ({
 
 jest.mock("../insights/InlineExpenseInsight", () => () => null);
 
-// BUD-001-T05 -- CategoryBudgets has its own suite (budget/CategoryBudgets.test.js)
-// and needs a QueryClientProvider; not under test here.
 jest.mock("./budget/CategoryBudgets", () => () => null);
 
-// EXP-002-T06 -- ExpensesPage now reads/writes the URL via useSearchParams.
-// Mocked wholesale (this codebase's established pattern for
-// react-router-dom -- see AddExpense.test.js/App.startup.test.js) rather
-// than wrapping in a real Router: these tests don't exercise URL
-// persistence, so an empty, inert pair keeps existing behavior unchanged.
-// See ExpensesPage.urlState.test.js for the dedicated URL-sync tests.
 jest.mock("react-router-dom", () => ({
   useSearchParams: () => [new URLSearchParams(), jest.fn()],
 }), { virtual: true });
@@ -52,9 +39,8 @@ const makeExpense = (id) => ({ _id: id, expenseName: `Expense ${id}`, expenseAmo
 
 function selectCustomRange(startDate = "2026-01-01", endDate = "2026-01-31") {
   fireEvent.change(screen.getByDisplayValue("Filter By"), { target: { value: "custom" } });
-  const dateInputs = document.querySelectorAll('input[type="date"]');
-  fireEvent.change(dateInputs[0], { target: { value: startDate } });
-  fireEvent.change(dateInputs[1], { target: { value: endDate } });
+  fireEvent.change(screen.getByLabelText("Start date"), { target: { value: startDate } });
+  fireEvent.change(screen.getByLabelText("End date"), { target: { value: endDate } });
 }
 
 describe("ExpensesPage -- custom-range infinite query", () => {
@@ -79,13 +65,54 @@ describe("ExpensesPage -- custom-range infinite query", () => {
       isInsightReady: false,
     });
 
-    // Never actually consulted in custom mode, but ExpensesPage always calls the hook (rules of hooks).
     useExpensesQuery.mockReturnValue({ data: undefined, isLoading: false, dataUpdatedAt: 0 });
   });
 
   afterEach(() => {
     cleanup();
     delete window.IntersectionObserver;
+  });
+
+  it("shows a subtotal until row 51 arrives and preserves the order across pages", () => {
+    const firstPage = {
+      success: true,
+      data: Array.from({ length: 50 }, (_, i) => makeExpense(51 - i)),
+      hasMore: true,
+      nextCursor: "cursor",
+    };
+    const query = {
+      data: { pages: [firstPage] },
+      isLoading: false,
+      hasNextPage: true,
+      isFetchingNextPage: false,
+      fetchNextPage: jest.fn(),
+    };
+    useInfiniteExpensesQuery.mockReturnValue(query);
+    const props = { onDelete: jest.fn(), setIsEdit: jest.fn() };
+    const { rerender } = render(<ExpensesPage {...props} />);
+    selectCustomRange("2026-01-01", "2026-02-28");
+
+    expect(screen.getByText("Subtotal (50 loaded) ₹500.00")).toBeInTheDocument();
+    expect(screen.queryByText(/^Total /)).not.toBeInTheDocument();
+    act(() => {
+      observerCallback([{ isIntersecting: true }]);
+    });
+    expect(query.fetchNextPage).toHaveBeenCalledTimes(1);
+
+    const lastPage = { success: true, data: [makeExpense(1)], hasMore: false, nextCursor: null };
+    useInfiniteExpensesQuery.mockReturnValue({
+      ...query,
+      data: { pages: [firstPage, lastPage] },
+      hasNextPage: false,
+    });
+    rerender(<ExpensesPage {...props} />);
+
+    expect(screen.getByText("Total ₹510.00")).toBeInTheDocument();
+    expect(screen.queryByText(/Subtotal/)).not.toBeInTheDocument();
+    const rows = screen.getAllByText(/^Expense \d+$/);
+    expect(rows).toHaveLength(51);
+    expect(rows[49]).toHaveTextContent(/^Expense 2$/);
+    expect(rows[50]).toHaveTextContent(/^Expense 1$/);
   });
 
   it("renders expenses flattened from every already-fetched page", () => {
@@ -117,7 +144,7 @@ describe("ExpensesPage -- custom-range infinite query", () => {
     render(<ExpensesPage onDelete={jest.fn()} setIsEdit={jest.fn()} />);
     selectCustomRange();
 
-    expect(document.querySelector(".loading-dots")).toBeInTheDocument();
+    expect(screen.getByRole("status", { name: "Loading expenses" })).toBeInTheDocument();
   });
 
   it("shows the load-more indicator only while the server reports another page exists, and fetches it once the sentinel intersects", () => {
@@ -159,6 +186,7 @@ describe("ExpensesPage -- custom-range infinite query", () => {
       observerCallback([{ isIntersecting: true }]);
     });
 
+    expect(screen.getByText("Subtotal (1 loaded) ₹10.00")).toBeInTheDocument();
     expect(fetchNextPage).not.toHaveBeenCalled();
   });
 

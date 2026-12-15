@@ -1,5 +1,7 @@
 "use strict";
 
+const { monthLabel, startOfDay } = require("../../utils/appCalendar");
+
 // Md that more than one module needs.
 
 const { getMonthRange } = require("../HelperServices/datecal.service");
@@ -33,11 +35,7 @@ const ERROR_CODES = Object.freeze({
   INVALID_ID: "INVALID_ID",
 });
 
-// Server-local calendar month, matching getMonthRange() (and therefore the
-// total budget's own month boundaries).
-function formatMonth(date) {
-  return `${date.getFullYear()}-${String(date.getMonth() + 1).padStart(2, "0")}`;
-}
+const formatMonth = monthLabel;
 
 function currentMonth(now = new Date()) {
   return formatMonth(now);
@@ -56,10 +54,10 @@ function parseMonth(raw) {
   return { ok: true, month };
 }
 
-// First instant of the month, server-local.
+// First instant of the month in the app calendar.
 function monthToDate(month) {
   const [year, monthNumber] = month.split("-").map(Number);
-  return new Date(year, monthNumber - 1, 1);
+  return startOfDay(year, monthNumber);
 }
 
 // { monthStart, monthEnd } -- same boundaries recalculateBudget() uses.

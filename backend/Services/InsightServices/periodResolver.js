@@ -1,43 +1,20 @@
-// Resolve the date range for an insights period, or null if unsupported.
-const resolvePeriod = (period) => {
-    const now = new Date();
+const { calendarParts, startOfDay, monthLabel } = require('../../utils/appCalendar');
 
-    switch (period) {
-        case 'current_month': {
-            const startDate = new Date(
-                now.getFullYear(),
-                now.getMonth(),
-                1
-            );
-
-            const endDate = new Date(
-                now.getFullYear(),
-                now.getMonth() + 1,
-                1
-            );
-
-            return { startDate, endDate };
-        }
-
-        case 'financial_year': {
-            const currentYear = now.getFullYear();
-            const currentMonth = now.getMonth();
-
-            // Indian financial year runs April to March.
-            const fyStartYear =
-                currentMonth >= 3
-                    ? currentYear
-                    : currentYear - 1;
-
-            const startDate = new Date(fyStartYear, 3, 1);
-            const endDate = new Date(fyStartYear + 1, 3, 1);
-
-            return { startDate, endDate };
-        }
-
-        default:
-            return null;
+// The list, totals and insight cards must all read the same half-open period.
+function resolvePeriod(period, now = new Date()) {
+    const { year, month } = calendarParts(now);
+    let startDate, endDate;
+    if (period === 'current_month') {
+        startDate = startOfDay(year, month);
+        endDate = startOfDay(year, month + 1);
+    } else if (period === 'financial_year') {
+        const firstYear = month >= 4 ? year : year - 1;
+        startDate = startOfDay(firstYear, 4);
+        endDate = startOfDay(firstYear + 1, 4);
+    } else {
+        return null;
     }
-};
+    return { startDate, endDate, periodStart: monthLabel(startDate) };
+}
 
 module.exports = { resolvePeriod };

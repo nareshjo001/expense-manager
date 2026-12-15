@@ -1,6 +1,5 @@
 const mongoose = require("mongoose");
 
-// T01/T02 -- tracks a queued (large) export end-to-end. js's SYNC_ROW_LIMIT.
 const exportRequestSchema = new mongoose.Schema({
   userId: {
     type: mongoose.Schema.Types.ObjectId,
@@ -19,20 +18,21 @@ const exportRequestSchema = new mongoose.Schema({
   },
   dateFrom: { type: Date, default: null },
   dateTo: { type: Date, default: null },
+  calendarTimeZone: { type: String },
   status: {
     type: String,
     enum: ["queued", "processing", "ready", "failed", "expired"],
     default: "queued",
     required: true,
   },
-  // Opaque, unguessable token used in the download URL -- never the Mongo _id (sequential/enumerable) and never the raw disk path.
   downloadToken: {
     type: String,
     required: true,
     unique: true,
   },
-  // Server-relative path under the generated-exports directory -- never sent to the client (the controller resolves downloadToken -> this path server-side only).
+  // Store a server-relative path only.
   filePath: { type: String, default: null },
+  deletePending: { type: Boolean, index: { sparse: true } },
   fileName: { type: String, default: null },
   rowCount: { type: Number, default: null },
   sizeBytes: { type: Number, default: null },
@@ -41,7 +41,6 @@ const exportRequestSchema = new mongoose.Schema({
   expiresAt: { type: Date, default: null },
 }, { timestamps: true });
 
-// Real query patterns: a user listing/polling their own requests (userId), and the cron sweep resolving a token to a request (downloadToken, already uniquely indexed) or scanning for expired ones (status + expiresAt).
 exportRequestSchema.index({ userId: 1, createdAt: -1 });
 exportRequestSchema.index({ status: 1, expiresAt: 1 });
 

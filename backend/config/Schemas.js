@@ -1,8 +1,6 @@
 const mongoose = require('mongoose');
 const { Schema } = mongoose;
-// Keeps each *Minor shadow field in sync on every write, behind the MONEY_MINOR_DUAL_WRITE_ENABLED flag.
 const { attachMoneyMinorSync } = require('../utils/moneyMinorSync');
-// Js. month against the same parser those call sites already rely on -- not to change the persisted format.
 const { parseMonthKey } = require('../utils/monthKeyNormalization');
 
 const userSchema = new Schema({
@@ -11,7 +9,6 @@ const userSchema = new Schema({
         required: true
     },
     email: {
-        // Canonical representation: lowercase + trimmed.
         type: String,
         required: true,
         unique: true,
@@ -50,12 +47,15 @@ const userSchema = new Schema({
         index: { expireAfterSeconds: 0 }
     },
 
-    // T03 (ADR-0007) -- set together when a re-authenticated deletion request is accepted; both null means no deletion is pending.
     deletionRequestedAt: {
         type: Date,
         default: null
     },
     deletionScheduledPurgeAt: {
+        type: Date,
+        default: null
+    },
+    deletionPurgeStartedAt: {
         type: Date,
         default: null
     }
@@ -83,7 +83,6 @@ const expenseSchema = new Schema({
         type: Number,
         required: true
     },
-    // Shadow integer-paise field (ADR-0003).
     expenseAmountMinor: {
         type: Number,
         required: false,
@@ -100,8 +99,15 @@ const expenseSchema = new Schema({
         type: Boolean,
         default: false
     },
+    recurringDefinitionId: {
+        type: Schema.Types.ObjectId,
+        ref: 'recurringExpenses',
+        immutable: true
+    },
 
-    // Fields for ML predictions
+    // Legacy feedback IDs cannot safely deduplicate replays.
+    mlFeedbackExpected: { type: Boolean, immutable: true },
+
     mlPredictedCategory: {
         type: String,
         default: ""
@@ -115,20 +121,16 @@ const expenseSchema = new Schema({
         default: false
     },
 
-    // Abstained below: whether the prediction shown for this expense was an abstained suggestion (ML-003-T03/T04) rather than an auto-filled, committed prediction.
     wasMlAbstained: {
         type: Boolean,
         default: false
     }
 }, { timestamps: true });
 
-// Prevent duplicate expense ids within a single account.
 expenseSchema.index({ userId: 1, id: 1 }, { unique: true });
 
-// Support per-user expense lookups and date range queries.
 expenseSchema.index({ userId: 1, expenseDate: 1 });
 
-// DAT-001-T06 -- see backend/utils/moneyMinorSync.js.
 attachMoneyMinorSync(expenseSchema, [
     { legacyField: 'expenseAmount', minorField: 'expenseAmountMinor' },
 ]);
@@ -140,7 +142,6 @@ const budgetSchema = new Schema({
         required: true
     },
     month: {
-        // G. md). md).
         type: String,
         required: true,
         validate: {
@@ -153,8 +154,6 @@ const budgetSchema = new Schema({
         min: 0,
         required: true,
     },
-    // DAT-001-T04 -- shadow integer-paise fields (ADR-0003), same
-    // additive/optional treatment as expenseAmountMinor above.
     budgetMinor: {
         type: Number,
         required: false,
@@ -168,23 +167,21 @@ const budgetSchema = new Schema({
         type: Number,
         required: false,
     },
-    // Phase C.2 -- atomic write-fencing generation stamp, mirrors
     syncRevision: {
         type: Number,
         default: 0
     }
 }, { timestamps: true });
 
-// Prevent duplicate budget documents per user and month.
 budgetSchema.index({ userId: 1, month: 1 }, { unique: true });
 
-// DAT-001-T06 -- see backend/utils/moneyMinorSync.js.
 attachMoneyMinorSync(budgetSchema, [
     { legacyField: 'budget', minorField: 'budgetMinor' },
     { legacyField: 'spent', minorField: 'spentMinor' },
 ]);
 
 const MlFeedbackSchema = new mongoose.Schema({
+    expenseId: { type: Schema.Types.ObjectId, ref: 'expenses', immutable: true },
 
     expenseName: {
         type: String,
@@ -207,19 +204,15 @@ const MlFeedbackSchema = new mongoose.Schema({
     },
 
     corrected: {
-        // Kept for backward compatibility with existing feedback documents and
-        // the backend collector while lifecycle status is adopted.
         type: Boolean,
         default: false
     },
 
-    // Whether the prediction this feedback document is about was an abstained suggestion (ML-003-T03/T04) rather than an auto-filled, committed prediction.
     abstained: {
         type: Boolean,
         default: false
     },
 
-    // Records what happened to a shown prediction, derived server-side (never trusted from the client) from `abstained` x `corrected`: committed (abstained=false), kept -> "accepted" committed (abstained=false), overridden -> "corrected" abstained (abstained=true), kept as-is -> "viewed" (the user viewed the suggestion and used it -- a near-miss signal that the abstain threshold may be higher than it needs to be) abstained (abstained=true), overridden -> "abstained" (the model correctly declined to guess; the user chose independently) Left null (not backfilled) for every feedback document written before this field existed -- there is no reliable way to reconstruct whether an old document's prediction was abstained.
     outcome: {
         type: String,
         enum: {
@@ -229,7 +222,6 @@ const MlFeedbackSchema = new mongoose.Schema({
         default: null
     },
 
-    // --- Feedback lifecycle (Phase A) ---
     status: {
         type: String,
         enum: {
@@ -239,33 +231,27 @@ const MlFeedbackSchema = new mongoose.Schema({
         default: null
     },
 
-    // Will reference an ML training-run record once training-run persistence
     trainingRunId: {
         type: Schema.Types.ObjectId,
         default: null
     },
 
-    // Number of times this document has been reserved by a training run
     attempts: {
         type: Number,
         default: 0,
         min: [0, 'attempts cannot be negative']
     },
 
-    // Short description of the most recent failure/rejection reason for
     lastError: {
         type: String,
         default: null
     },
 
-    // When this document was last reserved by a training run's export step.
     reservedAt: {
         type: Date,
         default: null
     },
 
-    // When this document was confirmed to be part of a successfully
-    // activated training run.
     trainedAt: {
         type: Date,
         default: null
@@ -294,8 +280,6 @@ const IncomeSchema = new mongoose.Schema({
         type: Number,
         required: true
     },
-    // DAT-001-T04 -- shadow integer-paise field (ADR-0003), same
-    // additive/optional treatment as expenseAmountMinor above.
     incomeAmountMinor: {
         type: Number,
         required: false,
@@ -304,7 +288,6 @@ const IncomeSchema = new mongoose.Schema({
         type: Date,
         required: true
     },
-    // Remediation Workstream B -- client-generated idempotency key for
     idempotencyKey: {
         type: String,
         default: undefined
@@ -313,10 +296,8 @@ const IncomeSchema = new mongoose.Schema({
 
 
 
-// Support per-user income lookups and date range queries.
 IncomeSchema.index({ userId: 1, incomeDate: 1 });
 
-// Remediation Workstream B -- durable database-level uniqueness for income
 const INCOME_IDEMPOTENCY_INDEX = {
     key: { userId: 1, idempotencyKey: 1 },
     options: {
@@ -328,7 +309,6 @@ const INCOME_IDEMPOTENCY_INDEX = {
 
 IncomeSchema.index(INCOME_IDEMPOTENCY_INDEX.key, INCOME_IDEMPOTENCY_INDEX.options);
 
-// DAT-001-T06 -- see backend/utils/moneyMinorSync.js.
 attachMoneyMinorSync(IncomeSchema, [
     { legacyField: 'incomeAmount', minorField: 'incomeAmountMinor' },
 ]);

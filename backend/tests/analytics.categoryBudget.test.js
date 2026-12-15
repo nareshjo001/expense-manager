@@ -1,9 +1,4 @@
-// BUD-001-T04 -- categoryBudgetAnalyzer: deterministic threshold/risk facts
-// and the `<summary>` shape from
-// docs/budgets/BUD-001-T01-category-budget-invariants.md section 3.
-//
-// Every `now` is built with the LOCAL Date constructor, matching the
-// contract's server-local month boundaries, so these tests pass in any TZ.
+process.env.APP_TIME_ZONE = Intl.DateTimeFormat().resolvedOptions().timeZone;
 
 const mongoose = require("mongoose");
 const {
@@ -12,7 +7,6 @@ const {
   daysInMonthOf,
 } = require("../analytics/analyzers/categoryBudgetAnalyzer");
 
-// 15 Sep 2026, noon local -- mid-month of a 30-day month.
 const MID_SEPTEMBER = new Date(2026, 8, 15, 12, 0, 0);
 
 const alloc = (category, amountMinor, id = `id-${category}`) => ({ _id: id, category, amountMinor });
@@ -29,7 +23,6 @@ const run = (overrides = {}) =>
     ...overrides,
   });
 
-// Single-allocation helper: amount 10,000 paise, `spent` paise spent.
 const single = (spentMinor, overrides = {}) => {
   const result = run({
     allocations: [alloc("Food", 10000)],
@@ -153,7 +146,6 @@ describe("categoryBudgetAnalyzer -- per-category facts", () => {
     expect(result.categories[0].utilization).toBe(33.33);
   });
 
-  // I10 tier boundaries: Safe <= 70 < Warning <= 90 < Critical <= 100 < Overspent.
   it.each([
     [0, 0, "Safe"],
     [7000, 70, "Safe"],
@@ -174,12 +166,12 @@ describe("categoryBudgetAnalyzer -- projection", () => {
     it.each([
       ["2026-01", 31],
       ["2026-02", 28],
-      ["2028-02", 29], // leap year
-      ["2000-02", 29], // divisible by 400
-      ["2026-03", 31], // contains a DST start in many zones
+      ["2028-02", 29],
+      ["2000-02", 29],
+      ["2026-03", 31],
       ["2026-04", 30],
-      ["2026-10", 31], // contains a DST end in many zones
-      ["2026-11", 30], // contains a DST end in North America
+      ["2026-10", 31],
+      ["2026-11", 30],
       ["2026-09", 30],
       ["2026-12", 31],
     ])("%s has %i days", (month, days) => {
@@ -218,7 +210,6 @@ describe("categoryBudgetAnalyzer -- projection", () => {
     });
 
     it("rounds the projection to a whole paise", () => {
-      // 1000 / 3 * 31 = 10333.33...
       const now = new Date(2026, 0, 3, 12);
       expect(single(1000, { month: "2026-01", now }).projectedSpentMinor).toBe(10333);
     });
@@ -271,18 +262,17 @@ describe("categoryBudgetAnalyzer -- projection", () => {
 });
 
 describe("categoryBudgetAnalyzer -- atRisk truth table", () => {
-  // Mid-September (day 15 of 30): projected = 2 x spent. Amount 10000.
   it.each([
     [3000, "Safe", "Safe", false],
     [4000, "Safe", "Warning", false],
-    [4500, "Safe", "Warning", false], // projected exactly 90% -> still Warning
-    [4501, "Safe", "Critical", true], // projected 90.02%
-    [5000, "Safe", "Critical", true], // projected exactly 100%
+    [4500, "Safe", "Warning", false],
+    [4501, "Safe", "Critical", true],
+    [5000, "Safe", "Critical", true],
     [5001, "Safe", "Overspent", true],
     [8000, "Warning", "Overspent", true],
     [9500, "Critical", "Overspent", true],
     [10000, "Critical", "Overspent", true],
-    [10001, "Overspent", "Overspent", false], // already Overspent: a fact, not a risk
+    [10001, "Overspent", "Overspent", false],
   ])("spent %i: status %s, projected %s -> atRisk %s", (spentMinor, status, projectedStatus, atRisk) => {
     expect(single(spentMinor)).toMatchObject({ status, projectedStatus, atRisk });
   });

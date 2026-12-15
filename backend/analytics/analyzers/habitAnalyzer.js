@@ -1,3 +1,4 @@
+const { dayLabel } = require("../../utils/appCalendar");
 const { normalizeCategory } = require('../../utils/categoryNormalization');
 
 const toSafeNumber = (value, fallback = 0) => {
@@ -5,8 +6,6 @@ const toSafeNumber = (value, fallback = 0) => {
   return Number.isFinite(num) ? num : fallback;
 };
  
-// DAT-001-T03 -- shared with every other money-rounding call site via
-// backend/utils/money.js, instead of an independently redefined helper.
 const { roundMoney: round2 } = require("../../utils/money");
  
 const MS_PER_DAY = 1000 * 60 * 60 * 24;
@@ -14,13 +13,6 @@ const MS_PER_DAY = 1000 * 60 * 60 * 24;
 const parseDate = (value) => {
   const date = new Date(value);
   return Number.isNaN(date.getTime()) ? null : date;
-};
- 
-const toLocalDateKey = (date) => {
-  const y = date.getFullYear();
-  const m = String(date.getMonth() + 1).padStart(2, "0");
-  const d = String(date.getDate()).padStart(2, "0");
-  return `${y}-${m}-${d}`;
 };
  
 const median = (numbers = []) => {
@@ -55,11 +47,11 @@ const calculateWeekendVsWeekday = (expenses = []) => {
  
   for (const expense of list) {
     const date = parseDate(expense?.expenseDate);
-    if (!date) continue; // skip malformed dates instead of crashing or miscounting
+    if (!date) continue;
  
     const amount = toSafeNumber(expense?.expenseAmount);
-    const day = date.getDay();
-    const dateKey = toLocalDateKey(date);
+    const dateKey = dayLabel(date);
+    const day = new Date(dateKey).getUTCDay();
  
     if (day === 0 || day === 6) {
       weekendSpent += amount;
@@ -73,7 +65,6 @@ const calculateWeekendVsWeekday = (expenses = []) => {
   const hasWeekendData = weekendDays.size > 0;
   const hasWeekdayData = weekdayDays.size > 0;
  
-  // null (not 0) when a bucket has no data at all — 0 would look like
   const weekendAverage = hasWeekendData ? round2(weekendSpent / weekendDays.size) : null;
   const weekdayAverage = hasWeekdayData ? round2(weekdaySpent / weekdayDays.size) : null;
  
@@ -132,7 +123,6 @@ const calculateMicroSpending = (expenses = [], config = {}) => {
     )
   );
 
-  // Calculate this BEFORE using it
   const contributionPercentage =
     totalSpent === 0
       ? 0
@@ -157,7 +147,7 @@ const calculateMicroSpending = (expenses = [], config = {}) => {
   };
 };
  
-// Both sides of the impulse-category match go through the shared normalizeCategory() before comparing (config.categories vs each expense's stored expenseCategory) -- fixes the old exact-string match that silently understated totals for case/whitespace variants, without changing which categories count as impulsive; a category that fails to normalize just never matches (null is filtered from the configured set), never throws.
+// Normalize both sides of the category match.
 const calculateImpulseSpending = (expenses = [], config = {}) => {
   const list = Array.isArray(expenses) ? expenses : [];
   const impulseCategories = new Set(
@@ -173,7 +163,6 @@ const calculateImpulseSpending = (expenses = [], config = {}) => {
 
   const categoryTotals = {};
   for (const expense of impulseExpenses) {
-    // Every item in impulseExpenses already matched a normalized category
     const category = normalizeCategory(expense?.expenseCategory);
     categoryTotals[category] = round2(
       (categoryTotals[category] || 0) + toSafeNumber(expense?.expenseAmount)
@@ -192,7 +181,6 @@ const calculateImpulseSpending = (expenses = [], config = {}) => {
   return {
     transactionCount: impulseExpenses.length,
     totalSpent: impulseAmount,
-    // Two different questions, kept separate on purpose: how much of
     transactionSharePercentage:
       list.length === 0 ? 0 : round2((impulseExpenses.length / list.length) * 100),
     amountSharePercentage: totalSpent === 0 ? 0 : round2((impulseAmount / totalSpent) * 100),
@@ -217,7 +205,6 @@ const calculateSubscriptionPattern = (expenses = []) => {
             : highest
         );
  
-  // Grouped by name/category instead of returning the raw expense
   const subscriptionsBreakdown = {};
   for (const sub of subscriptions) {
     const key = sub?.expenseName || sub?.expenseCategory || "Unknown";
@@ -235,7 +222,6 @@ const calculateSubscriptionPattern = (expenses = []) => {
   };
 };
  
-// Compares the normalized category against canonical "Shopping" rather than the raw stored string -- fixes the old exact-match that silently missed cased/whitespace-padded variants, without changing which name counts as shopping; a missing/invalid category normalizes to null and simply never matches.
 const calculateShoppingFrequency = (expenses = []) => {
   const list = Array.isArray(expenses) ? expenses : [];
   const shoppingExpenses = list.filter((e) => normalizeCategory(e?.expenseCategory) === "Shopping");
@@ -245,7 +231,7 @@ const calculateShoppingFrequency = (expenses = []) => {
       shoppingExpenses
         .map((e) => parseDate(e?.expenseDate))
         .filter(Boolean)
-        .map(toLocalDateKey)
+        .map(dayLabel)
     ),
   ].sort();
  
@@ -266,7 +252,6 @@ const calculateShoppingFrequency = (expenses = []) => {
   };
 };
  
-/* @param {Array} expenses */
 const analyze = (expenses = [], config = {}) => {
   const list = Array.isArray(expenses) ? expenses : [];
  

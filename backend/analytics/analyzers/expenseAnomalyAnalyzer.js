@@ -1,11 +1,9 @@
-// A pure, deterministic expense-anomaly analyzer -- no database/Redis/filesystem/HTTP/ML-service calls; reportGenerator.js is the only caller and stores the return value unmodified. Detects expenses unusually large relative to the authenticated user's own historical spending in the exact same category, never relative to other users or categories, and never downward (refunds excluded by design) -- a personal-history observation, not a fraud or "financial problem" signal.
 "use strict";
 
 const { anomaly: RULES } = require("./scores/expenseAnomalyRules");
-// Category grouping is normalized through the same shared utility forecastInputAggregator.js uses (normalizeCategoryForGrouping), so case/whitespace/alias variants of the same category ("Food"/"food", "Medical"/"Health") share one baseline instead of silently fragmenting sample size on both the candidate and historical sides.
 const { normalizeCategoryForGrouping } = require("../../utils/categoryNormalization");
 
-// Narrowly guarded numeric coercion -- Number() can throw for a Symbol or a valueOf/toString-less object; any such value is treated as invalid data to skip, same as a non-finite result.
+// Malformed values can throw during numeric coercion.
 const toFiniteAmount = (value) => {
   let num;
   try {
@@ -21,8 +19,6 @@ const parseDate = (value) => {
   return Number.isNaN(date.getTime()) ? null : date;
 };
 
-// DAT-001-T03 -- shared with every other money-rounding call site via
-// backend/utils/money.js, instead of an independently redefined helper.
 const { roundMoney: round2 } = require("../../utils/money");
 
 const isNonBlankString = (value) => typeof value === "string" && value.trim() !== "";
@@ -30,7 +26,6 @@ const isNonBlankString = (value) => typeof value === "string" && value.trim() !=
 const normalizeExpenseName = (value) =>
   isNonBlankString(value) ? value.trim().replace(/\s+/g, " ").toLowerCase() : null;
 
-// The single, safe identifier-serialization helper -- coerces `_id` to a string exactly once; a missing/blank/uncoercible value is rejected without crashing analyze(). The original `_id` is never retained or exposed, only this serialized string.
 const serializeId = (value) => {
   if (value === undefined || value === null) return null;
 
@@ -44,21 +39,18 @@ const serializeId = (value) => {
   return asString === "" ? null : asString;
 };
 
-// Unrounded median -- calculations must stay unrounded until public output.
 const median = (numbers) => {
   const sorted = [...numbers].sort((a, b) => a - b);
   const mid = Math.floor(sorted.length / 2);
   return sorted.length % 2 !== 0 ? sorted[mid] : (sorted[mid - 1] + sorted[mid]) / 2;
 };
 
-// Median Absolute Deviation, unrounded. MAD's 50% breakdown point means the
-// baseline is not dragged upward by the very outliers being detected.
 const medianAbsoluteDeviation = (numbers, numbersMedian) => {
   const deviations = numbers.map((n) => Math.abs(n - numbersMedian));
   return median(deviations);
 };
 
-const monthKey = (date) => `${date.getFullYear()}-${String(date.getMonth() + 1).padStart(2, "0")}`;
+const { monthLabel: monthKey, startOfMonth } = require("../../utils/appCalendar");
 
 const buildStats = (records) => {
   const amounts = records.map((record) => record.amount);
@@ -71,29 +63,25 @@ const buildStats = (records) => {
   };
 };
 
-// Builds one candidate record from a raw expense, or null if it fails any
-// eligibility check. Never mutates the source `expense` object.
 const toCandidate = (expense, monthStart, monthEndExclusive) => {
   if (!expense || typeof expense !== "object") return null;
 
   const amount = toFiniteAmount(expense.expenseAmount);
-  if (amount === null || amount <= 0) return null; // refunds/zero excluded; upper-tail only
+  if (amount === null || amount <= 0) return null;
 
   if (!isNonBlankString(expense.expenseCategory)) return null;
 
-  // Coerced exactly once here; this same string is reused as the public
-  // `expenseId` later -- never re-derived, never the raw `_id` value.
+  // Coerce the identifier once so later comparisons use the same value.
   const id = serializeId(expense._id);
   if (id === null) return null;
 
   const date = parseDate(expense.expenseDate);
   if (!date) return null;
-  if (date < monthStart || date >= monthEndExclusive) return null; // must fall within the analysis month
+  if (date < monthStart || date >= monthEndExclusive) return null;
 
   return {
     id,
     name: isNonBlankString(expense.expenseName) ? expense.expenseName : "",
-    // Canonical grouping value (categoryNormalization.js), not the raw
     category: normalizeCategoryForGrouping(expense.expenseCategory),
     normalizedName: normalizeExpenseName(expense.expenseName),
     amount,
@@ -101,7 +89,6 @@ const toCandidate = (expense, monthStart, monthEndExclusive) => {
   };
 };
 
-// True when a baseline record is a valid, in-window, same-category, positive-amount historical data point -- normalizes the baseline record's raw category through the same shared utility before comparing, so historical-side variants converge on the same baseline as the candidate side.
 const toBaselineRecord = (expense, category, baselineStart, baselineEndExclusive) => {
   if (!expense || typeof expense !== "object") return null;
   if (normalizeCategoryForGrouping(expense.expenseCategory) !== category) return null;
@@ -139,8 +126,6 @@ const severityForMultiple = (thresholdMultiple) => {
   return tier ? tier.label : RULES.severityTiers[RULES.severityTiers.length - 1].label;
 };
 
-// Deterministic tie-break chain: thresholdMultiple desc, amount desc,
-// expenseDate desc, expenseId lexicographically (ascending).
 const compareAnomalies = (a, b) => {
   if (b._sortMultiple !== a._sortMultiple) return b._sortMultiple - a._sortMultiple;
   if (b._sortAmount !== a._sortAmount) return b._sortAmount - a._sortAmount;
@@ -151,7 +136,6 @@ const compareAnomalies = (a, b) => {
   return 0;
 };
 
-/* @param {object} input */
 const analyze = ({
   currentMonthExpenses = [],
   recentExpensePool = [],
@@ -177,17 +161,11 @@ const analyze = ({
   });
 
   if (!monthStart || Number.isNaN(monthStart.getTime())) {
-    // Malformed/missing anchor date -- no month can be evaluated. Fails
-    // safe rather than guessing or throwing.
     return emptyResult("NO_ELIGIBLE_CURRENT_EXPENSES");
   }
 
-  const monthEndExclusive = new Date(monthStart.getFullYear(), monthStart.getMonth() + 1, 1);
-  const baselineStart = new Date(
-    monthStart.getFullYear(),
-    monthStart.getMonth() - RULES.baselineWindowMonths,
-    1
-  );
+  const monthEndExclusive = startOfMonth(monthStart, 1);
+  const baselineStart = startOfMonth(monthStart, -RULES.baselineWindowMonths);
   const baselineWindow = {
     months: RULES.baselineWindowMonths,
     start: baselineStart.toISOString(),
@@ -213,7 +191,7 @@ const analyze = ({
     ? "current_budget"
     : "historical_monthly_spending";
 
-  // Only compute baselines for categories at least one candidate needs -- matches how eligibleCategoryCount/insufficientHistoryCategoryCount are defined and avoids wasted work.
+  // Build baselines only for categories with candidates.
   const candidateCategories = [...new Set(candidates.map((c) => c.category))];
 
   const categoryRecords = new Map();
@@ -252,7 +230,7 @@ const analyze = ({
     comparedExpenseCount += 1;
     comparedCategories.add(candidate.category);
 
-    if (stats.median <= 0) continue; // defensive: cannot happen given positive baseline amounts
+    if (stats.median <= 0) continue;
 
     const amountRatio = candidate.amount / stats.median;
 
@@ -268,7 +246,6 @@ const analyze = ({
       methodThreshold = RULES.modifiedZ.threshold;
       isFlagged = modifiedZ >= RULES.modifiedZ.threshold && amountRatio >= RULES.modifiedZ.minAmountRatio;
     } else {
-      // MAD === 0 (median > 0, guaranteed above) -- degenerate-dispersion fallback.
       method = "MEDIAN_RATIO";
       methodScore = amountRatio;
       methodThreshold = RULES.medianRatio.threshold;
@@ -312,7 +289,6 @@ const analyze = ({
         thresholdMultiple: round2(thresholdMultiple),
         amountRatio: round2(amountRatio),
       },
-      // Sort keys only -- stripped before the value is returned.
       _sortMultiple: thresholdMultiple,
       _sortAmount: candidate.amount,
       _sortDate: candidate.date,

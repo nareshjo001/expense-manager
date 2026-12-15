@@ -1,6 +1,5 @@
 "use strict";
 
-// Read/list/detail/link/delete orchestration over persisted Receipt documents.
 const mongoose = require("mongoose");
 const Receipt = require("../../models/Receipt");
 const { ExpenseModel } = require("../../config/Schemas");
@@ -24,7 +23,6 @@ function isValidObjectId(id) {
   return typeof id === "string" && mongoose.Types.ObjectId.isValid(id);
 }
 
-// Shapes one Receipt document for a client response. js's downloadUrl never exposes ExportRequest's filePath.
 function toSafeShape(doc) {
   return {
     id: String(doc._id),
@@ -39,15 +37,13 @@ function toSafeShape(doc) {
     linkedExpenseId: doc.linkedExpenseId ? String(doc.linkedExpenseId) : null,
     linkedAt: doc.linkedAt,
     imageUrl: `/api/receipts/${String(doc._id)}/image`,
-    // Js's DUPLICATE_STATUSES).
     duplicateStatus: doc.duplicateStatus || "unreviewed",
     duplicateOfReceiptId: doc.duplicateOfReceiptId ? String(doc.duplicateOfReceiptId) : null,
   };
 }
 
-// Returns the requesting user's own receipts, newest first, each in the client-safe shape.
 async function listReceipts({ userId, reviewStatus, linked }) {
-  const filter = { userId };
+  const filter = { userId, retentionStartedAt: null };
 
   if (reviewStatus !== undefined) {
     if (!RECEIPT_REVIEW_STATUS_VALUES.includes(reviewStatus)) {
@@ -69,38 +65,43 @@ async function listReceipts({ userId, reviewStatus, linked }) {
   return docs.map(toSafeShape);
 }
 
-// Ownership-scoped single-document read (see module header on the
-// NOT_FOUND collapsing).
 async function getReceiptDetail({ userId, receiptId }) {
   if (!isValidObjectId(receiptId)) {
     throw makeError(`getReceiptDetail: invalid receiptId "${receiptId}".`, ERROR_CODES.NOT_FOUND);
   }
-  const doc = await Receipt.findOne({ _id: receiptId, userId }).lean();
+  const doc = await Receipt.findOne({ _id: receiptId, userId, retentionStartedAt: null }).lean();
   if (!doc) {
     throw makeError(`getReceiptDetail: no receipt "${receiptId}" for this user.`, ERROR_CODES.NOT_FOUND);
   }
   return toSafeShape(doc);
 }
 
-// Ownership-scoped resolve of the pointer a controller needs to stream the image bytes through the storage adapter.
 async function getReceiptImageRef({ userId, receiptId }) {
   if (!isValidObjectId(receiptId)) {
     throw makeError(`getReceiptImageRef: invalid receiptId "${receiptId}".`, ERROR_CODES.NOT_FOUND);
   }
-  const doc = await Receipt.findOne({ _id: receiptId, userId }).select("storageKey mimeType").lean();
+  const doc = await Receipt.findOne({ _id: receiptId, userId, retentionStartedAt: null }).select("storageKey mimeType").lean();
   if (!doc) {
     throw makeError(`getReceiptImageRef: no receipt "${receiptId}" for this user.`, ERROR_CODES.NOT_FOUND);
   }
   return { storageKey: doc.storageKey, mimeType: doc.mimeType };
 }
 
-// Links a receipt to an expense.
+// Unlinking preserves the image and review history.
+async function unlinkReceiptsForExpense({ userId, expenseId }) {
+  await Receipt.updateMany(
+    { userId, linkedExpenseId: expenseId },
+    { $set: { linkedExpenseId: null, linkedAt: null } }
+  );
+}
+
 async function linkReceiptToExpense({ userId, receiptId, expenseId }) {
   if (!isValidObjectId(receiptId)) {
     throw makeError(`linkReceiptToExpense: invalid receiptId "${receiptId}".`, ERROR_CODES.NOT_FOUND);
   }
 
-  const receipt = await Receipt.findOne({ _id: receiptId, userId });
+  const available = { _id: receiptId, userId, retentionStartedAt: null };
+  const receipt = await Receipt.findOne(available).select("linkedExpenseId").lean();
   if (!receipt) {
     throw makeError(`linkReceiptToExpense: no receipt "${receiptId}" for this user.`, ERROR_CODES.NOT_FOUND);
   }
@@ -117,21 +118,31 @@ async function linkReceiptToExpense({ userId, receiptId, expenseId }) {
     );
   }
 
-  if (receipt.linkedExpenseId && String(receipt.linkedExpenseId) !== String(expenseId)) {
+  const linked = await Receipt.findOneAndUpdate(
+    { ...available, linkedExpenseId: { $in: [null, expenseId] } },
+    { $set: { linkedExpenseId: expenseId, linkedAt: new Date() } },
+    { returnDocument: "after" }
+  ).lean();
+  if (linked) {
+    // Deletion may have finished between the first read and the update.
+    const stillExists = await ExpenseModel.findOne({ _id: expenseId, userId }).select("_id").lean();
+    if (!stillExists) {
+      await unlinkReceiptsForExpense({ userId, expenseId });
+      throw makeError("Expense no longer available.", ERROR_CODES.EXPENSE_NOT_FOUND);
+    }
+    return toSafeShape(linked);
+  }
+
+  const current = await Receipt.findOne(available).select("linkedExpenseId").lean();
+  if (current?.linkedExpenseId && String(current.linkedExpenseId) !== String(expenseId)) {
     throw makeError(
       `linkReceiptToExpense: receipt "${receiptId}" is already linked to a different expense.`,
       ERROR_CODES.ALREADY_LINKED_TO_ANOTHER_EXPENSE
     );
   }
-
-  receipt.linkedExpenseId = expenseId;
-  receipt.linkedAt = new Date();
-  await receipt.save();
-  return toSafeShape(receipt.toObject());
+  throw makeError(`linkReceiptToExpense: receipt "${receiptId}" unavailable.`, ERROR_CODES.NOT_FOUND);
 }
 
-// Unlinks a receipt from whatever expense it is currently linked to.
-// Idempotent -- unlinking an already-unlinked receipt is not an error.
 async function unlinkReceiptFromExpense({ userId, receiptId }) {
   if (!isValidObjectId(receiptId)) {
     throw makeError(`unlinkReceiptFromExpense: invalid receiptId "${receiptId}".`, ERROR_CODES.NOT_FOUND);
@@ -148,7 +159,6 @@ async function unlinkReceiptFromExpense({ userId, receiptId }) {
   return toSafeShape(receipt.toObject());
 }
 
-// Only expenseName/expenseAmount/expenseDate (the three checks below) are ever merged onto extractedFields.
 function validateCorrections(corrections) {
   const merged = {};
 
@@ -176,14 +186,12 @@ function validateCorrections(corrections) {
         ERROR_CODES.INVALID_CORRECTION
       );
     }
-    // Js's extractDate -- a correction keeps that same representation rather than silently reformatting it).
     merged.expenseDate = date;
   }
 
   return merged;
 }
 
-// Marks a receipt reviewed.
 async function markReceiptReviewed({ userId, receiptId, corrections }) {
   if (!isValidObjectId(receiptId)) {
     throw makeError(`markReceiptReviewed: invalid receiptId "${receiptId}".`, ERROR_CODES.NOT_FOUND);
@@ -198,7 +206,7 @@ async function markReceiptReviewed({ userId, receiptId, corrections }) {
     const validated = validateCorrections(corrections);
     if (Object.keys(validated).length > 0) {
       receipt.extractedFields = { ...(receipt.extractedFields || {}), ...validated };
-      // Mixed -- Mongoose does not auto-detect an in-place object replacement like this one, so the change is explicitly flagged for save() the way Mixed fields always require (see Mongoose's own Mixed-type caveat).
+      // Mongoose cannot detect in-place changes to Mixed fields.
       receipt.markModified("extractedFields");
     }
   }
@@ -209,7 +217,7 @@ async function markReceiptReviewed({ userId, receiptId, corrections }) {
   return toSafeShape(receipt.toObject());
 }
 
-// Ownership-scoped delete. Deletes the GridFS object FIRST (via the storage adapter's own deleteReceiptObject, which is documented as idempote.
+// Delete the image first so failed cleanup can be retried.
 async function deleteReceipt({ userId, receiptId }) {
   if (!isValidObjectId(receiptId)) {
     throw makeError(`deleteReceipt: invalid receiptId "${receiptId}".`, ERROR_CODES.NOT_FOUND);
@@ -235,6 +243,7 @@ module.exports = {
   getReceiptImageRef,
   linkReceiptToExpense,
   unlinkReceiptFromExpense,
+  unlinkReceiptsForExpense,
   markReceiptReviewed,
   deleteReceipt,
 };

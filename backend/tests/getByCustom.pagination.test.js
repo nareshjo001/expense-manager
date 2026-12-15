@@ -1,8 +1,6 @@
-// EXP-003 -- backend/Controllers/GetExpenseControllers/getbycustom.js pagination.
 "use strict";
 
 const SCHEMAS_PATH = "../config/Schemas";
-const FETCH_EXPENSES_PATH = "./fetchExpenses";
 const RECURRING_STATE_PATH = "../Services/RecurringServices/recurringStateService";
 
 const USER_ID = "64f1a2b3c4d5e6f7a8b9c0aa";
@@ -18,17 +16,13 @@ function expenseDoc(dateStr, id) {
   return { _id: id, userId: USER_ID, expenseDate: new Date(dateStr), expenseAmount: 10, expenseName: "x", expenseCategory: "Food" };
 }
 
-// Builds a fake ExpenseModel.find(...).sort(...).limit(...).lean() chain
-// over an in-memory array, applying the exact $or keyset filter shape
-// pagination.js produces (so the test exercises the real filter, not a
-// hand-simplified stand-in for it).
 function makeExpenseModel(allDocs) {
   return {
     find: jest.fn((filter) => {
       let results = allDocs.filter((d) => String(d.userId) === String(filter.userId));
 
       if (filter.expenseDate && filter.expenseDate.$gte) {
-        results = results.filter((d) => d.expenseDate >= filter.expenseDate.$gte && d.expenseDate <= filter.expenseDate.$lte);
+        results = results.filter((d) => d.expenseDate >= filter.expenseDate.$gte && d.expenseDate < filter.expenseDate.$lt);
       }
 
       if (filter.$or) {
@@ -40,7 +34,8 @@ function makeExpenseModel(allDocs) {
       }
 
       const chain = {
-        sort: () => {
+        sort: (order) => {
+          expect(order).toEqual({ expenseDate: -1, _id: -1 });
           results = [...results].sort((a, b) => b.expenseDate - a.expenseDate || (a._id < b._id ? 1 : -1));
           return chain;
         },
@@ -83,10 +78,6 @@ const DOCS = [
   expenseDoc("2026-01-06", "64f1a2b3c4d5e6f7a8b9c005"),
 ];
 
-// EXP-003-T03 -- this route no longer has an unbounded path. These tests
-// previously asserted the opposite (omitting `limit` returned the whole
-// range); that behaviour was the "unbounded user history" the feature exists
-// to remove, so the assertions were inverted rather than deleted.
 describe("getByCustom -- bounded by default (no pagination params)", () => {
   test("omitting limit still returns a bounded page carrying hasMore/nextCursor", async () => {
     const { getByCustom } = loadController({ allDocs: DOCS });
@@ -97,9 +88,6 @@ describe("getByCustom -- bounded by default (no pagination params)", () => {
 
     expect(res.statusCode).toBe(200);
     expect(res.body.success).toBe(true);
-    // Fewer documents than DEFAULT_LIMIT exist, so all 5 come back -- but the
-    // pagination envelope is present, which is what proves the bounded path
-    // ran rather than the old unbounded one.
     expect(res.body.data).toHaveLength(5);
     expect(res.body.hasMore).toBe(false);
     expect(res.body.nextCursor).toBeNull();
@@ -127,6 +115,35 @@ describe("getByCustom -- bounded by default (no pagination params)", () => {
 });
 
 describe("getByCustom -- cursor pagination", () => {
+  test.each([
+    ["51 distinct dates", false],
+    ["equal timestamps across rows 50 and 51", true],
+  ])("keeps newest-first cursor order for %s", async (_scenario, tie) => {
+    const docs = Array.from({ length: 51 }, (_, i) => {
+      const day = tie && i === 0 ? 2 : i + 1;
+      return expenseDoc(Date.UTC(2026, 0, day, 12), (i + 1).toString(16).padStart(24, "0"));
+    });
+    const { getByCustom } = loadController({ allDocs: docs });
+    const { decodeCursor } = require("../utils/pagination");
+    const query = { startDate: "2026-01-01", endDate: "2026-02-28" };
+    const first = buildRes();
+    await getByCustom({ userId: USER_ID, query }, first);
+
+    expect(first.statusCode).toBe(200);
+    expect(first.body.data).toHaveLength(50);
+    expect(first.body.hasMore).toBe(true);
+    expect(decodeCursor(first.body.nextCursor)).toEqual({ date: docs[1].expenseDate, id: docs[1]._id });
+
+    const last = buildRes();
+    await getByCustom({ userId: USER_ID, query: { ...query, cursor: first.body.nextCursor } }, last);
+    expect(last.statusCode).toBe(200);
+    expect(last.body.data).toHaveLength(1);
+    expect(last.body.hasMore).toBe(false);
+    expect(last.body.nextCursor).toBeNull();
+    const rows = [...first.body.data, ...last.body.data];
+    expect(rows.map((row) => row._id)).toEqual(docs.map((doc) => doc._id).reverse());
+  });
+
   test("returns a bounded first page with hasMore and a usable nextCursor", async () => {
     const { getByCustom } = loadController({ allDocs: DOCS });
     const req = { userId: USER_ID, query: { startDate: "2026-01-01", endDate: "2026-01-31", limit: "2" } };
@@ -171,8 +188,6 @@ describe("getByCustom -- cursor pagination", () => {
     expect(res.body.errorCode).toBe("INVALID_PAGINATION_PARAMS");
   });
 
-  // Previously a 400. With a documented default page size, a cursor on its
-  // own is no longer ambiguous, so it is accepted and uses DEFAULT_LIMIT.
   test("accepts a well-formed cursor supplied without a limit, using the default page size", async () => {
     const { encodeCursor } = require("../utils/pagination");
     const { getByCustom } = loadController({ allDocs: DOCS });
@@ -187,8 +202,6 @@ describe("getByCustom -- cursor pagination", () => {
     expect(res.body.hasMore).toBe(false);
   });
 
-  // A present-but-invalid limit is still rejected: quietly serving the default
-  // would hide the client's mistake and make the page size look intentional.
   test("still rejects a present but out-of-range limit rather than defaulting", async () => {
     const { MAX_LIMIT } = require("../utils/pagination");
     const { getByCustom } = loadController({ allDocs: DOCS });

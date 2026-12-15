@@ -1,7 +1,8 @@
 import React, { useState, useEffect, useCallback, useRef } from 'react';
-// DAT-001-T06 -- all money renders through the shared formatter.
-import { formatMoney } from "../../utils/money";
+import { expenseTotalMinor, formatMoney } from "../../utils/money";
 import { motion } from 'framer-motion';
+import { parseISO } from 'date-fns';
+import { useCalendarDay } from '../../hooks/useCalendarMonth';
 import '../common/QueryState.css';
 
 import { ExpenseItem, formatDateRange } from '../imports/expensesImport';
@@ -13,24 +14,12 @@ import { useModalA11y } from '../hooks/useModalA11y';
 
 import { useExpenseInsights } from '../contexts/ai-contexts/ExpenseInsightsContext';
 import InlineExpenseInsight from '../insights/InlineExpenseInsight'
-// EXP-002-T05 -- imported directly (not via ../imports/expensesImport)
-// so existing tests that jest.mock that barrel module are unaffected;
-// this is a plain, dependency-free presentational component.
 import ExpenseFilterBar from './ExpenseFilterBar';
-// EXP-002-T06 -- ExpensesPage is mounted at "/" inside LandingPage.js's
-// <Routes> (itself inside App.js's <BrowserRouter>), so a router context
-// is always present in production. Tests mock 'react-router-dom' wholesale
-// (this codebase's established pattern -- see AddExpense.test.js/App.
-// startup.test.js) rather than wrapping in a real MemoryRouter.
 import { useSearchParams } from 'react-router-dom';
 
 const INITIAL_VISIBLE_EXPENSES = 30;
 const EXPENSE_RENDER_BATCH_SIZE = 25;
 
-// EXP-002-T05 -- the optional search-filter fields, always held as strings
-// (controlled-input shape); ExpensesPage types/trims them into the real
-// request params right before the API call. Empty string == "not set" for
-// every field, including isRecurring's third "Any" state.
 const emptySearchFilters = {
   nameContains: '',
   category: '',
@@ -39,23 +28,11 @@ const emptySearchFilters = {
   isRecurring: '',
 };
 
-// EXP-002-T06 -- only these exact values are ever written by this page, so
-// only these are trusted back out of a URL (own or shared/bookmarked);
-// anything else in the query string is silently ignored rather than
-// passed through to a query hook or the recurring-status select.
 const KNOWN_FILTER_MODES = ['bycategory', 'custom'];
 const KNOWN_PERIODS = ['thismonth', 'thisyear'];
 const KNOWN_RECURRING_VALUES = ['true', 'false'];
 
-// Displays the user's expenses with filter/date-range controls and cancellable, race-safe data fetching.
 const ExpensesPage = ({ onDelete, setIsEdit }) => {
-  // EXP-002-T06 -- initial state loads from the URL once, synchronously,
-  // so a shared/bookmarked link reproduces the same view on first render
-  // (no flash of the default view before a correction effect fires).
-  // `searchParams` itself is never read again after this -- state stays
-  // the single source of truth and a one-way effect below (state -> URL)
-  // keeps the address bar in sync, which avoids any read/write feedback
-  // loop with react-router.
   const [searchParams, setSearchParams] = useSearchParams();
 
   const [filter, setFilter] = useState(() => {
@@ -68,9 +45,6 @@ const ExpensesPage = ({ onDelete, setIsEdit }) => {
   });
   const [startDate, setStartDate] = useState(() => searchParams.get('start') || '');
   const [endDate, setEndDate] = useState(() => searchParams.get('end') || '');
-  // EXP-002-T05 -- only meaningful in custom mode (the only mode backed by
-  // GET /expense/search); reset alongside startDate/endDate whenever the
-  // filter mode changes, same as the date range itself.
   const [searchFilters, setSearchFilters] = useState(() => {
     const recurring = searchParams.get('recurring');
     return {
@@ -125,18 +99,12 @@ const ExpensesPage = ({ onDelete, setIsEdit }) => {
     };
   }, [isFilterDropdownOpen]);
 
+  const today = parseISO(useCalendarDay());
   const expensesQuery = useExpensesQuery(filter, period);
 
-  // EXP-003-T05 -- the only expense mode with real cursor pagination
-  // available server-side; it's driven by its own infinite query rather
-  // than the plain one above, and fetches network pages on demand instead
-  // of pulling the whole date range up front.
+  // Only custom ranges use server pagination.
   const isCustomMode = filter === 'custom' && Boolean(startDate) && Boolean(endDate);
 
-  // EXP-002-T05 -- types/trims the raw controlled-input strings into the
-  // real request shape right here, once, rather than in the filter bar or
-  // the API layer. `undefined` (not '') is what actually omits a param --
-  // see api/expenseApi.js's searchExpenses.
   const trimmedNameContains = searchFilters.nameContains.trim();
   const trimmedCategory = searchFilters.category.trim();
   const parsedMinAmount = searchFilters.minAmount === '' ? undefined : Number(searchFilters.minAmount);
@@ -151,19 +119,7 @@ const ExpensesPage = ({ onDelete, setIsEdit }) => {
 
   const infiniteExpensesQuery = useInfiniteExpensesQuery(startDate, endDate, isCustomMode, activeSearchFilters);
 
-  // EXP-002-T06 -- one-way sync of the view-defining state into the URL
-  // (state -> URL only; see the state-init comment above for why this
-  // doesn't also read searchParams back). Deliberately excludes anything
-  // that isn't part of "what data am I looking at" -- openMobileMenuId,
-  // visibleExpenseCount and the raw infinite-query cursor state stay out.
-  // Deliberately INCLUDES the four EXP-002-T01 search filters (not just
-  // mode/period/dates): this is a personal, single-owner finance app (no
-  // shared workspaces), the values are the user's own search terms over
-  // their own authenticated data, and the whole point of T06 is making
-  // this feature's stated goal -- "investigate spending or find a
-  // specific transaction" -- bookmarkable/shareable, which a URL missing
-  // the actual filters wouldn't achieve. Always a replace (never push) so
-  // typing in the filter bar doesn't spam browser history.
+  // Sync filters to the URL without feeding updates back into state.
   useEffect(() => {
     const nextParams = new URLSearchParams();
 
@@ -198,23 +154,15 @@ const ExpensesPage = ({ onDelete, setIsEdit }) => {
     ? (infiniteExpensesQuery.data?.pages ?? []).flatMap((page) => (page?.success ? page.data : []))
     : expensesQuery.data?.success ? expensesQuery.data.data : [];
   const loading = isCustomMode ? infiniteExpensesQuery.isLoading : expensesQuery.isLoading;
-  // Improvements-#13/FE-001-T08 -- previously unread: a genuine fetch
-  // failure left `loading` false and `groupedExpenses` empty, which
-  // rendered identically to "you have no expenses" on the app's main
-  // data screen. Surfaced as its own distinct, retryable state below.
   const isExpensesError = isCustomMode ? infiniteExpensesQuery.isError : expensesQuery.isError;
   const refetchActiveExpenses = isCustomMode ? infiniteExpensesQuery.refetch : expensesQuery.refetch;
   const loadMoreRef = useRef(null);
 
-  // FE-a11y: the custom-date-range overlay had no dialog semantics -- no
-  // role="dialog", no focus trap, no Escape handling. isCustomRangeOpen
-  // mirrors the same condition the overlay itself renders under, below.
   const customRangeDialogRef = useRef(null);
   const isCustomRangeOpen = filter === 'custom' && (!startDate || !endDate);
   useModalA11y(customRangeDialogRef, () => setFilter(''), isCustomRangeOpen);
   const [visibleExpenseCount, setVisibleExpenseCount] = useState(INITIAL_VISIBLE_EXPENSES);
 
-  // useQuery no longer supports an onSuccess callback, so insight notifications run here instead, once per new successful fetch.
   useEffect(() => {
     if (!expensesQuery.data?.success) return;
 
@@ -227,21 +175,20 @@ const ExpensesPage = ({ onDelete, setIsEdit }) => {
     }
   }, [expensesQuery.data, filter, period, notifyInitialLoad, notifyFilterApplied]);
 
-  // Derives grouped expenses and totals from backendExpenses — no separate state needed.
   let groupedExpenses = {};
-  let total = 0;
+  let totalMinor = 0;
   let categoryTotals = {};
 
   if (filter === '') {
     if (backendExpenses.length > 0) {
       groupedExpenses = { 'Last Week Expenses': backendExpenses };
-      total = backendExpenses.reduce((sum, exp) => sum + exp.expenseAmount, 0);
+      totalMinor = expenseTotalMinor(backendExpenses);
     }
   } else if (filter === 'bycategory') {
     if (backendExpenses && Object.keys(backendExpenses).length > 0 && period) {
       groupedExpenses = backendExpenses;
       categoryTotals = Object.entries(groupedExpenses).reduce((totals, [cat, exps]) => {
-        totals[cat] = Array.isArray(exps) ? exps.reduce((sum, exp) => sum + exp.expenseAmount, 0) : 0;
+        totals[cat] = Array.isArray(exps) ? expenseTotalMinor(exps) : 0;
         return totals;
       }, {});
     }
@@ -249,7 +196,7 @@ const ExpensesPage = ({ onDelete, setIsEdit }) => {
     if (backendExpenses.length > 0) {
       const label = formatDateRange(startDate, endDate);
       groupedExpenses = { [label]: backendExpenses };
-      total = backendExpenses.reduce((sum, exp) => sum + exp.expenseAmount, 0);
+      totalMinor = expenseTotalMinor(backendExpenses);
     }
   }
 
@@ -257,20 +204,14 @@ const ExpensesPage = ({ onDelete, setIsEdit }) => {
     (count, groupList) => count + (Array.isArray(groupList) ? groupList.length : 0),
     0
   );
-  // EXP-003-T05 -- in custom mode, "more" means another network page exists
-  // (server-driven); otherwise it means more of the already-fetched array
-  // hasn't been revealed to the DOM yet (client-side windowing, unchanged).
   const hasMoreExpenses = isCustomMode
     ? Boolean(infiniteExpensesQuery.hasNextPage)
     : visibleExpenseCount < totalExpenseCount;
 
-  // Preserve the existing filter/API behavior while keeping the DOM small.
   useEffect(() => {
     setVisibleExpenseCount(INITIAL_VISIBLE_EXPENSES);
   }, [filter, period, startDate, endDate, expensesQuery.dataUpdatedAt]);
 
-  // On mobile, one page-level menu state prevents multiple cards from being open.
-  // A pointer outside an action button or its menu closes the current one.
   useEffect(() => {
     if (!isMobile) {
       setOpenMobileMenuId(null);
@@ -290,8 +231,7 @@ const ExpensesPage = ({ onDelete, setIsEdit }) => {
     return () => document.removeEventListener('pointerdown', closeOnOutsidePointerDown);
   }, [isMobile, openMobileMenuId]);
 
-  // The page's fade animation creates a stacking context below the global SIA
-  // launcher. Hide that launcher only while a mobile expense menu is active.
+  // The fade animation creates a stacking context.
   useEffect(() => {
     const mobileMenuIsOpen = isMobile && Boolean(openMobileMenuId);
     document.body.classList.toggle('mobile-expense-menu-open', mobileMenuIsOpen);
@@ -313,10 +253,6 @@ const ExpensesPage = ({ onDelete, setIsEdit }) => {
     if (!hasMoreExpenses) return undefined;
 
     if (typeof window === 'undefined' || !('IntersectionObserver' in window)) {
-      // Degraded fallback (no IntersectionObserver support): reveal
-      // everything already fetched for the client-windowed modes, or fetch
-      // exactly one more network page for the infinite (custom) mode --
-      // never loop-fetch the entire range up front.
       if (isCustomMode) {
         revealMoreExpenses();
       } else {
@@ -339,10 +275,6 @@ const ExpensesPage = ({ onDelete, setIsEdit }) => {
     return () => observer.disconnect();
   }, [hasMoreExpenses, revealMoreExpenses, totalExpenseCount, isCustomMode]);
 
-  // EXP-003-T05 -- custom mode's `backendExpenses` only ever holds pages
-  // already fetched from the network (bounded by PAGE_SIZE per page), so it
-  // needs no further client-side truncation; the other modes still window
-  // their single, fully-fetched array to keep the DOM small.
   let remainingVisibleExpenses = visibleExpenseCount;
   const visibleGroups = isCustomMode
     ? Object.entries(groupedExpenses).filter(([, groupList]) => Array.isArray(groupList) && groupList.length > 0)
@@ -369,7 +301,7 @@ const ExpensesPage = ({ onDelete, setIsEdit }) => {
             </select>
           )}
           <div className="custom-filter-dropdown-wrapper" ref={filterDropdownRef}>
-            {/* Native select kept in sync for accessibility and testing compatibility */}
+            {/* Keep the native select in sync for accessibility. */}
             <select
               className="select-button filter-button custom-filter-native-select"
               value={filter}
@@ -429,7 +361,9 @@ const ExpensesPage = ({ onDelete, setIsEdit }) => {
         { Object.keys(groupedExpenses).length !== 0 && <p className="mobile-view">Your Expenses</p>}
       </div>
 
-      {isInsightReady && <InlineExpenseInsight items={insightText} />}
+      {isInsightReady && (filter === 'custom' || totalExpenseCount > 0) && (
+        <InlineExpenseInsight items={insightText} />
+      )}
 
       {isCustomMode && (
         <ExpenseFilterBar
@@ -440,7 +374,7 @@ const ExpensesPage = ({ onDelete, setIsEdit }) => {
       )}
 
       {loading ? (
-        <div className="loading-dots">
+        <div className="loading-dots" role="status" aria-label="Loading expenses">
           <span></span><span></span><span></span>
         </div>
       ) : isExpensesError ? (
@@ -478,6 +412,7 @@ const ExpensesPage = ({ onDelete, setIsEdit }) => {
                       <ExpenseItem
                         key={expenseId}
                         expense={exp}
+                        today={today}
                         onDelete={onDelete}
                         setIsEdit={setIsEdit}
                         isMobileMenuOpen={isMobile && openMobileMenuId === expenseId}
@@ -491,10 +426,12 @@ const ExpensesPage = ({ onDelete, setIsEdit }) => {
               </div>
 
               {filter === 'bycategory' && categoryTotals[category] !== undefined && (
-                <div className="total-section">Total {formatMoney(categoryTotals[category])}</div>
+                <div className="total-section">Total {formatMoney(null, categoryTotals[category])}</div>
               )}
               {(filter === '' || filter === 'custom') && (
-                <div className="total-section">Total {formatMoney(total)}</div>
+                <div className="total-section" aria-live="polite" aria-atomic="true">
+                  {isCustomMode && hasMoreExpenses ? `Subtotal (${totalExpenseCount} loaded)` : 'Total'} {formatMoney(null, totalMinor)}
+                </div>
               )}
             </div>
           ))}

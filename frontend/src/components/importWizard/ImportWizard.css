@@ -591,6 +591,29 @@ body:has(.import-wizard-page) .sia-entry-point {
     margin-top: 2px;
 }
 
+.import-row-category {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 6px;
+    margin-top: 6px;
+    color: var(--iw-label);
+    font-size: 0.85rem;
+}
+
+.import-row-category input {
+    min-width: 0;
+    width: min(100%, 14rem);
+    box-sizing: border-box;
+    padding: 7px 10px;
+    border: 1px solid var(--iw-input-border);
+    border-radius: 8px;
+    color: var(--iw-label);
+    background: var(--iw-input-bg);
+    font: inherit;
+    outline-color: var(--iw-input-focus);
+}
+
 .import-row-flags {
     display: flex;
     flex-direction: column;

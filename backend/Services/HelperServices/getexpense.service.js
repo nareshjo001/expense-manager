@@ -1,6 +1,7 @@
+const { toMinorUnits, toRupees } = require('../../utils/money');
+const { calendarParts, resolveMonthRange } = require('../ChartServices/chartRangeResolver');
 const { normalizeCategoryForGrouping } = require('../../utils/categoryNormalization');
 
-// To group expenses by category.
 const groupByCategoryHelper = (expenses) => {
     return expenses.reduce((groups, exp) => {
             const cat = normalizeCategoryForGrouping(exp.expenseCategory);
@@ -10,32 +11,42 @@ const groupByCategoryHelper = (expenses) => {
         }, {});
 }
 
-// Sort expense from newest to oldest (-1)
 const sortDescending = (expenses) => {
     return expenses.sort((a, b) =>
         b.expenseDate - a.expenseDate
     );
 };
 
-// Sort expense from oldest to newest (1)
 const sortAscending = (expenses) => {
     return expenses.sort((a, b) =>
         a.expenseDate - b.expenseDate
     );
 };
 
-// Group expenses by week
 const bucketByWeek = (expenses = [], options = {}) => {
     if (!Array.isArray(expenses)) return [];
     
     const { labelType = 'date' } = options;
     
+    if (labelType === 'weekNumber') {
+        // Week 1 includes the first day even when the week is partial.
+        const totals = new Map();
+        for (const exp of expenses) {
+            const { year, month, day } = calendarParts(exp.expenseDate);
+            const firstWeekday = new Date(Date.UTC(year, month - 1, 1)).getUTCDay();
+            const mondayOffset = (firstWeekday + 6) % 7;
+            const week = 1 + Math.floor((day - 1 + mondayOffset) / 7);
+            totals.set(week, (totals.get(week) || 0) + toMinorUnits(Number(exp.expenseAmount || 0)));
+        }
+        return [...totals].sort(([a], [b]) => a - b)
+            .map(([week, total]) => ({ week: `Week ${week}`, total: toRupees(total) }));
+    }
+
     const weeks = {};
 
     expenses.forEach(exp => {
         const date = new Date(exp.expenseDate);
 
-        // Calculate Monday as week start
         const weekStart = new Date(date);
         const day = weekStart.getDay();
         const diff = weekStart.getDate() - day + (day === 0 ? -6 : 1);
@@ -43,41 +54,29 @@ const bucketByWeek = (expenses = [], options = {}) => {
         weekStart.setHours(0,0,0,0);
 
         const key = weekStart.toISOString().slice(0,10);
-        weeks[key] = (weeks[key] || 0) + Number(exp.expenseAmount || 0);
+        weeks[key] = (weeks[key] || 0) + toMinorUnits(Number(exp.expenseAmount || 0));
     });
 
     const sortedWeeks = Object.entries(weeks)
-        .map(([week, total]) => ({ week, total }))
+        .map(([week, total]) => ({ week, total: toRupees(total) }))
         .sort((a, b) => new Date(a.week) - new Date(b.week));
 
-    // If labelType = weekNumber → convert labels
-    if (labelType === 'weekNumber') {
-        return sortedWeeks.map((item, index) => ({
-            week: `Week ${index + 1}`,
-            total: item.total
-        }));
-    }
-    
     return sortedWeeks;
 };
 
-// Group expenses by month
-const groupByMonth = (allExpenses = []) => {
-    const now = new Date();
-    let history = [];
-
+const groupByMonth = (allExpenses = [], now = new Date()) => {
+    const history = [];
+    const { year, month } = calendarParts(now);
     for (let i = 1; i <= 3; i++) {
-
-        const monthStart = new Date(now.getFullYear(), now.getMonth() - i, 1);
-        const monthEnd = new Date(now.getFullYear(), now.getMonth() - i + 1, 0, 23, 59, 59, 999);
-
+        const { startDate: monthStart, endDate: monthEnd } = resolveMonthRange(year, month - i);
+        const prior = calendarParts(monthStart);
         const monthExpenses = allExpenses.filter(e =>
             e.expenseDate >= monthStart &&
             e.expenseDate <= monthEnd
         );
 
         history.push({
-            month: `${monthStart.getFullYear()}-${monthStart.getMonth() + 1}`,
+            month: `${prior.year}-${prior.month}`,
             categories: groupByCategoryHelper(monthExpenses),
         });
     }

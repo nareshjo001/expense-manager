@@ -1,11 +1,3 @@
-// DAT-004-T0X -- cron/exportGeneration.js's runExportGenerationJob.
-//
-// node-cron's own schedule() is not exercised here (no real clock/interval
-// -- matches this codebase's other cron tests, which test the JOB BODY
-// directly). ExportRequest, the generation service, the lease and the
-// logger are all faked/mocked, the same pattern retryPush.itemClaim.test.js
-// uses for its own per-item-claim job. fs/promises is mocked too, so this
-// suite never touches the real generated-exports/ directory.
 "use strict";
 
 const CRON_PATH = "node-cron";
@@ -15,35 +7,45 @@ const LEASE_PATH = "../utils/jobLease";
 const LOGGER_PATH = "../utils/logger";
 const FS_PATH = "fs/promises";
 
-// Real, un-mocked -- pure constants/helpers, no DB or network access, so
-// there is no reason to fake this module's own contract.
 const { EXPORT_STATUSES } = require("../utils/exportTypes");
 
-// A minimal in-memory stand-in for the one Mongo behaviour the claim design
-// depends on: findOneAndUpdate matching and updating a document ATOMICALLY,
-// re-checking status at the moment of the update -- the same shape
-// retryPush.itemClaim.test.js's buildStore uses for claimNotification.
+// Simulate atomic claims in memory.
 function buildStore(docs) {
   const state = docs.map((d) => ({ ...d }));
 
+  function matches(doc, filter) {
+    return Object.entries(filter).every(([key, value]) => {
+      if (value?.$lte) return doc[key] <= value.$lte;
+      if (value instanceof Date) return doc[key]?.getTime() === value.getTime();
+      return doc[key] === value;
+    });
+  }
+
   return {
     state,
-    find: jest.fn(async (filter = {}) =>
-      state.filter((d) => filter.status === undefined || d.status === filter.status).map((d) => ({ ...d }))
-    ),
-    findOneAndUpdate: jest.fn(async (filter) => {
-      const doc = state.find((d) => String(d._id) === String(filter._id) && d.status === filter.status);
+    find: jest.fn(async (filter) => state.filter((d) => matches(d, filter)).map((d) => ({ ...d }))),
+    exists: jest.fn(async (filter) => state.some((d) => matches(d, filter))),
+    findOneAndUpdate: jest.fn(async (filter, update, options) => {
+      const doc = state.find((d) => matches(d, filter));
       if (!doc) return null;
-      doc.status = EXPORT_STATUSES.PROCESSING;
-      return { ...doc };
+      const before = { ...doc };
+      Object.assign(doc, update.$set, { updatedAt: new Date() });
+      return options?.returnDocument === "after" ? { ...doc } : before;
+    }),
+    findOneAndDelete: jest.fn(async (filter) => {
+      const index = state.findIndex((d) => matches(d, filter));
+      return index < 0 ? null : state.splice(index, 1)[0];
     }),
     updateOne: jest.fn(async (filter, update) => {
-      const doc = state.find((d) => String(d._id) === String(filter._id));
-      if (doc && update.$set) Object.assign(doc, update.$set);
-      return { acknowledged: true };
+      const doc = state.find((d) => matches(d, filter));
+      if (doc) Object.assign(doc, update.$set, { updatedAt: new Date() });
+      return { acknowledged: true, matchedCount: doc ? 1 : 0 };
     }),
   };
 }
+
+const token = "a".repeat(48);
+const originalPath = require("path").join(__dirname, "..", "generated-exports", token + ".json");
 
 function queuedRequest(overrides = {}) {
   return {
@@ -54,7 +56,7 @@ function queuedRequest(overrides = {}) {
     dateFrom: null,
     dateTo: null,
     status: EXPORT_STATUSES.QUEUED,
-    downloadToken: "tok1",
+    downloadToken: token,
     ...overrides,
   };
 }
@@ -67,7 +69,16 @@ function loadJob({ docs, generateImpl } = {}) {
     generateImpl || (async () => ({ content: "x", rowCount: 1, contentType: "application/json" }))
   );
   const mkdir = jest.fn(async () => {});
-  const writeFile = jest.fn(async () => {});
+  const files = new Set();
+  const writeFile = jest.fn(async (name) => { files.add(name); });
+  const open = jest.fn(async (name, flags) => {
+    if (flags === "wx" && files.has(name)) throw Object.assign(new Error("exists"), { code: "EEXIST" });
+    files.add(name);
+    return { writeFile: (content) => writeFile(name, content), close: jest.fn() };
+  });
+  const unlink = jest.fn(async (name) => {
+    if (!files.delete(name)) throw Object.assign(new Error("missing"), { code: "ENOENT" });
+  });
   const scheduled = {};
 
   jest.doMock(CRON_PATH, () => ({
@@ -78,8 +89,6 @@ function loadJob({ docs, generateImpl } = {}) {
   }));
   jest.doMock(EXPORT_REQUEST_PATH, () => store);
   jest.doMock(SERVICE_PATH, () => ({ generateExportPayload }));
-  // The lease is not under test here (job-level lease behaviour belongs to
-  // jobLease.test.js); run the body directly, same as retryPush's tests.
   jest.doMock(LEASE_PATH, () => ({
     runWithLease: async (_name, _ttl, fn) => {
       await fn({ isHeld: () => true });
@@ -87,10 +96,10 @@ function loadJob({ docs, generateImpl } = {}) {
     },
   }));
   jest.doMock(LOGGER_PATH, () => ({ logEvent: jest.fn() }));
-  jest.doMock(FS_PATH, () => ({ mkdir, writeFile }));
+  jest.doMock(FS_PATH, () => ({ mkdir, writeFile, open, unlink }));
 
   const mod = require("../cron/exportGeneration");
-  return { ...mod, store, generateExportPayload, mkdir, writeFile, run: () => scheduled.handler() };
+  return { ...mod, store, generateExportPayload, mkdir, writeFile, files, unlink, run: () => scheduled.handler() };
 }
 
 beforeEach(() => {
@@ -124,7 +133,7 @@ describe("runExportGenerationJob -- claim, generate, mark ready", () => {
     expect(writeFile).toHaveBeenCalledTimes(1);
 
     const [filePath, content] = writeFile.mock.calls[0];
-    expect(filePath).toContain("tok1.json");
+    expect(filePath).toBe(originalPath);
     expect(content).toBe('{"a":1}');
 
     const updated = store.state[0];
@@ -157,13 +166,13 @@ describe("runExportGenerationJob -- claim, generate, mark ready", () => {
     const dateFrom = new Date("2026-01-01");
     const dateTo = new Date("2026-01-31");
     const { run, generateExportPayload } = loadJob({
-      docs: [queuedRequest({ domain: "income", format: "csv", dateFrom, dateTo })],
+      docs: [queuedRequest({ domain: "income", format: "csv", dateFrom, dateTo, calendarTimeZone: "Asia/Kolkata" })],
     });
 
     await run();
 
     expect(generateExportPayload).toHaveBeenCalledWith(
-      expect.objectContaining({ domain: "income", format: "csv", dateFrom, dateTo })
+      expect.objectContaining({ domain: "income", format: "csv", dateFrom, dateTo, calendarTimeZone: "Asia/Kolkata" })
     );
   });
 });
@@ -172,52 +181,165 @@ describe("runExportGenerationJob -- claim-race protection", () => {
   test("skips an item another worker already claimed between the read and this worker's claim", async () => {
     const { run, store, generateExportPayload } = loadJob({ docs: [queuedRequest()] });
 
-    // The interleaving that matters: this worker has already READ the
-    // document (status "queued") when the other worker's claim lands --
-    // same shape as retryPush.itemClaim.test.js's equivalent test.
     const realFind = store.find.getMockImplementation();
     store.find.mockImplementation(async (...args) => {
       const snapshot = await realFind(...args);
-      store.state[0].status = EXPORT_STATUSES.PROCESSING; // the other worker wins, right here
+      if (args[0].status === EXPORT_STATUSES.QUEUED) {
+        store.state[0].status = EXPORT_STATUSES.PROCESSING;
+      }
       return snapshot;
     });
 
     await run();
 
     expect(generateExportPayload).not.toHaveBeenCalled();
-    // Untouched by this run -- the claim belongs to the worker that won.
     expect(store.state[0].status).toBe(EXPORT_STATUSES.PROCESSING);
   });
 
   test("two concurrent runs over the same queued document generate it only once", async () => {
-    jest.resetModules();
-    const store = buildStore([queuedRequest()]);
-    const generateExportPayload = jest.fn(async () => ({ content: "x", rowCount: 1, contentType: "application/json" }));
-    const scheduled = [];
-
-    jest.doMock(CRON_PATH, () => ({
-      schedule: (expr, handler) => {
-        scheduled.push(handler);
-        return { stop: () => {} };
-      },
-    }));
-    jest.doMock(EXPORT_REQUEST_PATH, () => store);
-    jest.doMock(SERVICE_PATH, () => ({ generateExportPayload }));
-    jest.doMock(LEASE_PATH, () => ({
-      runWithLease: async (_n, _t, fn) => {
-        await fn({ isHeld: () => true });
-        return { ran: true };
-      },
-    }));
-    jest.doMock(LOGGER_PATH, () => ({ logEvent: jest.fn() }));
-    jest.doMock(FS_PATH, () => ({ mkdir: jest.fn(async () => {}), writeFile: jest.fn(async () => {}) }));
-
-    require("../cron/exportGeneration");
-
-    await Promise.all([scheduled[0](), scheduled[0]()]);
+    const { run, store, generateExportPayload } = loadJob({ docs: [queuedRequest()] });
+    await Promise.all([run(), run()]);
 
     expect(generateExportPayload).toHaveBeenCalledTimes(1);
     expect(store.state[0].status).toBe(EXPORT_STATUSES.READY);
+  });
+});
+
+describe("deletion and abandoned generation", () => {
+  const remove = () => require("../Services/ExportServices/exportRequestService")
+    .deleteExportRequest({ userId: "user1", id: "req1" });
+  const processing = (ageMinutes) => queuedRequest({
+    status: "processing", updatedAt: new Date(Date.now() - ageMinutes * 60000),
+  });
+
+  test("deleting during generation leaves no request, output or ready event", async () => {
+    const job = loadJob({ docs: [queuedRequest()], generateImpl: async () => {
+      await remove();
+      return { content: "payload", rowCount: 1 };
+    } });
+    await job.run();
+    expect(job.store.state).toHaveLength(0);
+    expect(job.files.size).toBe(0);
+    expect(job.writeFile).not.toHaveBeenCalled();
+    expect(require(LOGGER_PATH).logEvent).not.toHaveBeenCalledWith(expect.objectContaining({ event: "export_ready" }));
+  });
+
+  test("deletion after writing wins over publication even without a stored filePath", async () => {
+    const job = loadJob({ docs: [queuedRequest()] });
+    const publish = job.store.updateOne.getMockImplementation();
+    job.store.updateOne.mockImplementationOnce(async (filter, update) => {
+      await remove();
+      return publish(filter, update);
+    });
+    await job.run();
+    expect(job.writeFile).toHaveBeenCalledTimes(1);
+    expect(job.store.state).toHaveLength(0);
+    expect(job.files.size).toBe(0);
+    expect(require(LOGGER_PATH).logEvent).not.toHaveBeenCalledWith(expect.objectContaining({ event: "export_ready" }));
+  });
+
+  test("reclaims an interrupted job with a partial file, leaving recent work alone", async () => {
+    const active = { ...processing(1), _id: "req2", downloadToken: "b".repeat(48) };
+    const job = loadJob({ docs: [processing(10), active] });
+    job.files.add(originalPath);
+    await job.run();
+    expect(job.store.state[0].status).toBe("ready");
+    expect(job.store.state[0].downloadToken).not.toBe(token);
+    expect([...job.files]).toEqual([job.store.state[0].filePath]);
+    expect(job.store.state[1]).toEqual(active);
+    expect(job.generateExportPayload).toHaveBeenCalledTimes(1);
+  });
+
+  test("an older worker cannot publish over or remove its replacement's export", async () => {
+    const job = loadJob({ docs: [queuedRequest()] });
+    const publish = job.store.updateOne.getMockImplementation();
+    job.store.updateOne.mockImplementationOnce(async (filter, update) => {
+      job.store.state[0].updatedAt = processing(10).updatedAt;
+      await job.run();
+      return publish(filter, update);
+    });
+    await job.run();
+    expect(job.generateExportPayload).toHaveBeenCalledTimes(2);
+    expect(job.store.state[0]).toMatchObject({ status: "ready", filePath: expect.not.stringContaining(token) });
+    expect([...job.files]).toEqual([job.store.state[0].filePath]);
+  });
+
+  test("deleting while the handle is open prevents publication", async () => {
+    const job = loadJob({ docs: [queuedRequest()] });
+    job.writeFile.mockImplementationOnce(async () => {
+      await remove();
+    });
+    await job.run();
+    expect(job.writeFile).toHaveBeenCalledTimes(1);
+    expect(job.store.state).toHaveLength(0);
+    expect(job.files.size).toBe(0);
+    expect(require(LOGGER_PATH).logEvent).not.toHaveBeenCalledWith(expect.objectContaining({ event: "export_ready" }));
+  });
+
+  test("only one competing worker reclaims the same abandoned job", async () => {
+    const job = loadJob({ docs: [processing(10)] });
+    job.files.add(originalPath);
+    await Promise.all([job.run(), job.run()]);
+    expect(job.generateExportPayload).toHaveBeenCalledTimes(1);
+    expect(job.store.state[0].status).toBe("ready");
+    expect([...job.files]).toEqual([job.store.state[0].filePath]);
+  });
+
+  test("a stale worker reporting failure cannot fail the replacement", async () => {
+    const job = loadJob({ docs: [queuedRequest()] });
+    job.generateExportPayload.mockImplementationOnce(async () => {
+      job.store.state[0].updatedAt = processing(10).updatedAt;
+      await job.run();
+      throw new Error("old worker stopped");
+    });
+    await job.run();
+    expect(job.store.state[0].status).toBe("ready");
+    expect([...job.files]).toEqual([job.store.state[0].filePath]);
+  });
+
+  test("a busy partial file is retried without losing its original path", async () => {
+    const job = loadJob({ docs: [processing(10)] });
+    job.files.add(originalPath);
+    job.unlink.mockRejectedValueOnce(Object.assign(new Error("busy"), { code: "EBUSY" }));
+    await job.run();
+    expect(job.store.state[0]).toMatchObject({ status: "processing", downloadToken: token });
+    expect(job.generateExportPayload).not.toHaveBeenCalled();
+    job.store.state[0].updatedAt = processing(10).updatedAt;
+    await job.run();
+    expect(job.store.state[0].status).toBe("ready");
+    expect([...job.files]).toEqual([job.store.state[0].filePath]);
+  });
+
+  test("a failed partial write is cleaned before reporting failure", async () => {
+    const job = loadJob({ docs: [queuedRequest()] });
+    job.writeFile.mockRejectedValueOnce(new Error("disk full"));
+    await job.run();
+    expect(job.store.state[0].status).toBe("failed");
+    expect(job.files.size).toBe(0);
+  });
+
+  test("an uncertain database acknowledgement never removes a successfully published file", async () => {
+    const job = loadJob({ docs: [queuedRequest()] });
+    const publish = job.store.updateOne.getMockImplementation();
+    job.store.updateOne.mockImplementationOnce(async (...args) => {
+      await publish(...args);
+      throw new Error("connection lost");
+    });
+    await job.run();
+    expect(job.store.state[0].status).toBe("ready");
+    expect([...job.files]).toEqual([job.store.state[0].filePath]);
+  });
+
+  test("busy storage keeps a cancelled request for retry without regenerating it", async () => {
+    const job = loadJob({ docs: [processing(10)] });
+    job.files.add(originalPath);
+    job.unlink.mockRejectedValueOnce(Object.assign(new Error("busy"), { code: "EBUSY" }));
+    await expect(remove()).rejects.toThrow();
+    expect(job.store.state[0]).toMatchObject({ status: "expired", deletePending: true });
+    await job.run();
+    expect(job.generateExportPayload).not.toHaveBeenCalled();
+    expect(job.store.state).toHaveLength(0);
+    expect(job.files.size).toBe(0);
   });
 });
 

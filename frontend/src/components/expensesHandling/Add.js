@@ -5,7 +5,7 @@ import AddIncome from './AddIncome';
 import './AddExpense.css';
 
 // Toggles between the Add Expense and Add Income forms.
-const Add = ({ isEdit, setIsEdit }) => {
+const Add = ({ isEdit, setIsEdit, onSuggestRule }) => {
   const [type, setType] = useState("expense");
 
   return (
@@ -40,7 +40,7 @@ const Add = ({ isEdit, setIsEdit }) => {
         </button>
       </div>
 
-      {type === "expense" ? <AddExpense isEdit={isEdit} setIsEdit={setIsEdit} /> : <AddIncome />}
+      {type === "expense" ? <AddExpense isEdit={isEdit} setIsEdit={setIsEdit} onSuggestRule={onSuggestRule} /> : <AddIncome />}
     </div>
   );
 };

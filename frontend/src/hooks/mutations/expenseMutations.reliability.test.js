@@ -1,4 +1,3 @@
-// Phase C -- Expense Mutation Reliability, Recovery, and Idempotency.
 import { useMutation, useQueryClient } from "@tanstack/react-query";
 import { addExpense, updateExpense, deleteExpense } from "../../api/expenseApi";
 import { queryKeys } from "../../query/queryKeys";
@@ -28,10 +27,6 @@ afterEach(() => {
 
 function captureOptions(hook) {
   const invalidateQueries = jest.fn();
-  // EXP-003-T06 -- useDeleteExpenseMutation additionally calls
-  // queryClient.setQueriesData to reconcile the paged expense cache;
-  // Add/Update never call it, but the shared describe.each below covers
-  // all three hooks with this same client stub.
   const setQueriesData = jest.fn();
   useQueryClient.mockReturnValue({ invalidateQueries, setQueriesData });
 
@@ -59,7 +54,6 @@ describe.each([
   it("invalidates expenses/budgets/reports/charts even when the response body is a Phase C 'pending' shape", () => {
     const { options, invalidateQueries } = captureOptions(hook);
 
-    // onSuccess never inspects its argument -- proven by calling it with a
     options.onSuccess({
       success: true,
       message: "Expense saved",
@@ -72,7 +66,11 @@ describe.each([
     expect(invalidateQueries).toHaveBeenCalledWith({ queryKey: queryKeys.budgets.all });
     expect(invalidateQueries).toHaveBeenCalledWith({ queryKey: queryKeys.reports.all });
     expect(invalidateQueries).toHaveBeenCalledWith({ queryKey: queryKeys.charts.all });
-    expect(invalidateQueries).toHaveBeenCalledTimes(4);
+    expect(invalidateQueries).toHaveBeenCalledWith({ queryKey: ["income", "summary"] });
+    expect(invalidateQueries).toHaveBeenCalledWith({ queryKey: ["income", "insights"] });
+    const refreshesReceipts = invalidateQueries.mock.calls.some(([filter]) => filter.queryKey === queryKeys.receipts.all);
+    expect(refreshesReceipts).toBe(hook === useDeleteExpenseMutation);
+    expect(invalidateQueries).toHaveBeenCalledTimes(hook === useDeleteExpenseMutation ? 7 : 6);
   });
 
   it("invalidates identically for a fully synchronized response -- pending vs synchronized is not a different code path", () => {
@@ -84,7 +82,7 @@ describe.each([
       replayed: false,
     });
 
-    expect(invalidateQueries).toHaveBeenCalledTimes(4);
+    expect(invalidateQueries).toHaveBeenCalledTimes(hook === useDeleteExpenseMutation ? 7 : 6);
   });
 });
 

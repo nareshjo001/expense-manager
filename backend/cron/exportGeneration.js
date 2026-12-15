@@ -1,9 +1,9 @@
 "use strict";
 
-// T0X -- generates queued financial exports.
 const cron = require("node-cron");
 const fs = require("fs/promises");
-const path = require("path");
+const { EXPORTS_DIR, exportPath, removeExportFile } = require("../Services/ExportServices/exportFile");
+const { finishExportDeletion, generateDownloadToken } = require("../Services/ExportServices/exportRequestService");
 const ExportRequest = require("../models/ExportRequest");
 const { generateExportPayload } = require("../Services/ExportServices/exportGenerationService");
 const { EXPORT_STATUSES, EXPORT_EXPIRY_HOURS, buildExportFileName } = require("../utils/exportTypes");
@@ -12,93 +12,128 @@ const { logEvent } = require("../utils/logger");
 
 const JOB_NAME = "exportGeneration";
 const LEASE_TTL_MS = 5 * 60 * 1000;
-const EXPORTS_DIR = path.join(__dirname, "..", "generated-exports");
 
-// Js's idempotent deleteMany, writing the same file twice from two racing generations is wasted work at best and a corrupted partial write at worst if they overlap on the same path.
+// The job lease and each export claim can expire independently.
 cron.schedule("*/2 * * * *", async () => {
   await runWithLease(JOB_NAME, LEASE_TTL_MS, runExportGenerationJob, { failOpen: false });
 });
 
-// Js's claimNotification: the filter re-checks status is still "queued" at claim time, so two instances racing the same document cannot both win -- the loser's findOneAndUpdate returns null and it is skipped, exactly like the notification retry loop's claim.
-async function claimExportRequest(requestId) {
+function claimFilter(request) {
+  return {
+    _id: request._id,
+    status: EXPORT_STATUSES.PROCESSING,
+    downloadToken: request.downloadToken,
+    updatedAt: request.updatedAt,
+  };
+}
+
+async function claimExportRequest(request) {
+  if (request.status === EXPORT_STATUSES.QUEUED) {
+    return ExportRequest.findOneAndUpdate(
+      { _id: request._id, status: EXPORT_STATUSES.QUEUED },
+      { $set: { status: EXPORT_STATUSES.PROCESSING } },
+      { returnDocument: "after" }
+    );
+  }
+
+  // Renew the exact claim before touching its file.
+  const stale = await ExportRequest.findOneAndUpdate(
+    claimFilter(request),
+    { $set: { updatedAt: new Date() } },
+    { returnDocument: "after" }
+  );
+  if (!stale) return null;
+  await removeExportFile(stale);
+
   return ExportRequest.findOneAndUpdate(
-    { _id: requestId, status: EXPORT_STATUSES.QUEUED },
-    { $set: { status: EXPORT_STATUSES.PROCESSING } },
-    { new: true }
+    claimFilter(stale),
+    { $set: { downloadToken: generateDownloadToken(), filePath: null } },
+    { returnDocument: "after" }
   );
 }
 
-// Message for anything that could leak internals.
-const GENERIC_FAILURE_MESSAGE = "Export generation failed";
+async function generate(claimed) {
+  const filter = claimFilter(claimed);
+  let output;
+  let opened = false;
+  try {
+    const { content, rowCount } = await generateExportPayload({
+      userId: claimed.userId,
+      domain: claimed.domain,
+      format: claimed.format,
+      dateFrom: claimed.dateFrom,
+      dateTo: claimed.dateTo,
+      calendarTimeZone: claimed.calendarTimeZone,
+    });
+
+    const filePath = exportPath(claimed);
+    await fs.mkdir(EXPORTS_DIR, { recursive: true });
+    const file = await fs.open(filePath, "wx", 0o600);
+    opened = true;
+    let owned;
+    try {
+      // Check ownership after opening because deletion can unlink an open file.
+      owned = await ExportRequest.exists(filter);
+      if (owned) await file.writeFile(content, "utf8");
+    } finally {
+      await file.close();
+    }
+    if (!owned) {
+      await removeExportFile(claimed);
+      return;
+    }
+
+    const readyAt = new Date();
+    output = {
+      status: EXPORT_STATUSES.READY,
+      filePath,
+      fileName: buildExportFileName(claimed.domain, claimed.format, readyAt),
+      rowCount,
+      sizeBytes: Buffer.byteLength(content, "utf8"),
+      readyAt,
+      expiresAt: new Date(readyAt.getTime() + EXPORT_EXPIRY_HOURS * 60 * 60 * 1000),
+      errorMessage: null,
+    };
+  } catch (err) {
+    if (opened) await removeExportFile(claimed);
+    const result = await ExportRequest.updateOne(filter, {
+      $set: { status: EXPORT_STATUSES.FAILED, errorMessage: "Export generation failed" },
+    });
+    if (result.matchedCount === 1) {
+      logEvent({ level: "error", scope: "export-generation", event: "export_failed",
+        requestId: String(claimed._id), errorCode: err?.code || null });
+    }
+    return;
+  }
+
+  // A lost response can hide a successful commit.
+  const result = await ExportRequest.updateOne(filter, { $set: output });
+  if (result.matchedCount === 0) {
+    await removeExportFile(claimed);
+  } else if (result.matchedCount === 1) {
+    logEvent({ level: "info", scope: "export-generation", event: "export_ready",
+      requestId: String(claimed._id), rowCount: output.rowCount });
+  }
+}
 
 async function runExportGenerationJob(lease) {
   try {
-    console.log("Export generation cron running:", new Date());
-
+    const cutoff = new Date(Date.now() - LEASE_TTL_MS);
+    const pending = await ExportRequest.find({ deletePending: true });
+    const stale = await ExportRequest.find({ status: EXPORT_STATUSES.PROCESSING, updatedAt: { $lte: cutoff } });
     const queued = await ExportRequest.find({ status: EXPORT_STATUSES.QUEUED });
-
-    for (const request of queued) {
-      // Js: continuing would mean generating exports alongside whichever instance took the lease over.
-      if (lease && typeof lease.isHeld === "function" && !lease.isHeld()) {
-        console.warn("Export generation cron: lease lost mid-run, stopping early.");
-        break;
-      }
-
-      const claimed = await claimExportRequest(request._id);
-      if (!claimed) continue; // another instance claimed it first
-
+    for (const request of [...pending, ...stale, ...queued]) {
+      if (lease && typeof lease.isHeld === "function" && !lease.isHeld()) break;
       try {
-        const { content, rowCount } = await generateExportPayload({
-          userId: claimed.userId,
-          domain: claimed.domain,
-          format: claimed.format,
-          dateFrom: claimed.dateFrom,
-          dateTo: claimed.dateTo,
-        });
-
-        await fs.mkdir(EXPORTS_DIR, { recursive: true });
-        const filePath = path.join(EXPORTS_DIR, `${claimed.downloadToken}.${claimed.format}`);
-        await fs.writeFile(filePath, content, "utf8");
-
-        const readyAt = new Date();
-        const expiresAt = new Date(readyAt.getTime() + EXPORT_EXPIRY_HOURS * 60 * 60 * 1000);
-
-        await ExportRequest.updateOne(
-          { _id: claimed._id },
-          {
-            $set: {
-              status: EXPORT_STATUSES.READY,
-              filePath,
-              fileName: buildExportFileName(claimed.domain, claimed.format, readyAt),
-              rowCount,
-              sizeBytes: Buffer.byteLength(content, "utf8"),
-              readyAt,
-              expiresAt,
-              errorMessage: null,
-            },
-          }
-        );
-
-        logEvent({
-          level: "info",
-          scope: "export-generation",
-          event: "export_ready",
-          requestId: String(claimed._id),
-          rowCount,
-        });
-      } catch (err) {
-        // Defensive: TOO_MANY_ROWS (and any other generation error) should not normally reach here, since the request-creation step already calls countExportRows before ever queuing this request -- but generateExportPayload re-checks internally too (see its own module comment), so a request that somehow slipped through still fails safely, as "failed" with a sanitized message, instead of being left stuck at "processing" or silently writing a truncated file.
-        await ExportRequest.updateOne(
-          { _id: claimed._id },
-          { $set: { status: EXPORT_STATUSES.FAILED, errorMessage: GENERIC_FAILURE_MESSAGE } }
-        );
-        logEvent({
-          level: "error",
-          scope: "export-generation",
-          event: "export_failed",
-          requestId: String(claimed._id),
-          errorCode: (err && err.code) || null,
-        });
+        if (request.deletePending) {
+          await finishExportDeletion(request);
+          continue;
+        }
+        const claimed = await claimExportRequest(request);
+        if (claimed) await generate(claimed);
+      } catch {
+        logEvent({ level: "error", scope: "export-generation", event: "export_deferred",
+          requestId: String(request._id) });
       }
     }
   } catch {

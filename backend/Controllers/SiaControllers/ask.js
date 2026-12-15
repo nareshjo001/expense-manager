@@ -1,4 +1,3 @@
-// SIA "ask" controller -- POST /sia/ask, the sole SIA endpoint, generic across all 8 supported intents (HEALTH_EXPLANATION, SPENDING_CHANGE_EXPLANATION, BUDGET_STATUS_EXPLANATION, CATEGORY_SPENDING_EXPLANATION, ANOMALY_EXPLANATION, SPENDING_FORECAST_EXPLANATION, FINANCIAL_RISK_EXPLANATION, CURRENT_SPENDING_SUMMARY) via the SYSTEM_PROMPTS_BY_INTENT lookup (question validated to 500 chars, rate-limited per user). Strictly read-only: no DB writes, no direct Mongo/Redis/Expense/Income/Budget/ML-service imports -- contextBuilder.js's buildContext() is the only financial-context boundary used. askLlm() (sia/llmService.js) is a real multi-provider (OpenAI, Gemini, Groq) implementation selected by SIA_LLM_PROVIDER; a provider that is unconfigured or not one of those three still normalizes to a generic 503 by design -- nothing here fabricates a response.
 "use strict";
 
 const { isSessionStoreAvailable } = require("../../sia/sessionStoreAvailability");
@@ -17,7 +16,6 @@ const idempotencyService = require("../../sia/idempotencyService");
 const { isSiaReady } = require("../../sia/readiness");
 const { buildGroundingSnapshot } = require("../../sia/groundingService");
 const { isValidObjectId } = require("mongoose");
-// Semantic routing extends the established deterministic intent path. It
 const { runSemanticPipeline } = require("../../sia/semanticPipeline");
 const { buildFinancialSnapshot } = require("../../sia/financialSnapshotService");
 const { answerDirectly } = require("../../sia/directAnswerService");
@@ -26,8 +24,6 @@ const { recordOperation } = require("../../utils/metrics");
 const { classifyProviderError, responseFor, CATEGORY } = require("../../sia/fallbackMessages");
 const siaPreferenceService = require("../../sia/siaPreferenceService");
 
-// Bounded conversation session support (additive) -- guarded by sessionStoreAvailability.js's live connection check so pre-existing tests (which don't connect to real MongoDB) never hang; unavailable is a valid, safe state, never thrown.
-// Every session-store interaction is best-effort and never fails the user's actual question, and never leaves a half-written turn -- appendTurn() only runs once a real answer exists. Session RESOLUTION and CREATION happen at two different points: an explicit session resolves up front (its history feeds the provider); a new conversation's session isn't created until a validated answer exists, so a failed first turn leaves nothing behind.
 async function safeFindOwnedSession(userId, sessionId) {
   if (!isSessionStoreAvailable()) return null;
   try {
@@ -37,7 +33,6 @@ async function safeFindOwnedSession(userId, sessionId) {
   }
 }
 
-// `firstQuestion` is optional, supplied only for a brand-new conversation's first answered turn (see finalizeAnswer()) -- this function never derives/interprets the question itself; sessionService.createSession() owns that (sia/sessionTitle.js).
 async function safeCreateSession(userId, firstQuestion) {
   if (!isSessionStoreAvailable()) return null;
   try {
@@ -52,11 +47,10 @@ async function safeAppendTurn(args) {
   try {
     await sessionService.appendTurn(args);
   } catch (_err) {
-    // Best-effort only -- the response already received is never retracted or altered if history fails to persist.
+    // Session updates must not invalidate an answer already returned.
   }
 }
 
-// Loads the bounded recent-turn window for LLM conversational continuity ONLY -- never a source of current financial facts (buildContext() is always called fresh every turn). A failure degrades to "no history this turn", never a failed request.
 async function safeLoadRecentTurns(sessionId, userId) {
   if (!isSessionStoreAvailable()) return [];
   try {
@@ -66,7 +60,6 @@ async function safeLoadRecentTurns(sessionId, userId) {
   }
 }
 
-// The enforcement point for a user's own SIA enable/disable choice.
 async function safeIsSiaEnabledForUser(userId) {
   try {
     return await siaPreferenceService.isEnabledForUser(userId);
@@ -75,21 +68,17 @@ async function safeIsSiaEnabledForUser(userId) {
   }
 }
 
-// Maximum accepted question length, measured after trimming -- longer is rejected with 400 before classification, context building, or the provider are reached.
 const MAX_QUESTION_LENGTH = 500;
 
 const HEALTH_EXPLANATION = "HEALTH_EXPLANATION";
 const SPENDING_CHANGE_EXPLANATION = "SPENDING_CHANGE_EXPLANATION";
 const BUDGET_STATUS_EXPLANATION = "BUDGET_STATUS_EXPLANATION";
 const CATEGORY_SPENDING_EXPLANATION = "CATEGORY_SPENDING_EXPLANATION";
-// Batch 2: additive only.
 const ANOMALY_EXPLANATION = "ANOMALY_EXPLANATION";
 const SPENDING_FORECAST_EXPLANATION = "SPENDING_FORECAST_EXPLANATION";
 const FINANCIAL_RISK_EXPLANATION = "FINANCIAL_RISK_EXPLANATION";
-// Additive only.
 const CURRENT_SPENDING_SUMMARY = "CURRENT_SPENDING_SUMMARY";
 
-// Fixed, intent-specific prompts, read-only framing throughout: explain from the supplied context only, never invent facts or claim raw-transaction access. HEALTH_EXPLANATION's context is always the CURRENT health score only (never a historical series), so the prompt forbids decline/change-over-time language -- backed by responseValidator.js's DECLINE_LANGUAGE_PATTERN check.
 const HEALTH_SYSTEM_PROMPT =
   "You are SIA, BALENISA's read-only financial explanation assistant. " +
   "Explain the user's financial-health result using only the supplied " +
@@ -101,7 +90,6 @@ const HEALTH_SYSTEM_PROMPT =
   "over time. If the context does not support a claim, say so. Keep the " +
   "explanation concise, clear, and non-judgmental.";
 
-// "contributed to"/"accounted for" is the strongest causal language permitted -- context doesn't establish true causality. trends.monthlyTrend is always exactly one current-vs-previous-month comparison, never a series, so the prompt forbids persistent/multi-month framing -- backed by responseValidator.js's PERSISTENCE_LANGUAGE_PATTERN check.
 const SPENDING_CHANGE_SYSTEM_PROMPT =
   "You are SIA, BALENISA's read-only financial explanation assistant. " +
   "Explain the user's spending change using only the supplied structured " +
@@ -116,7 +104,6 @@ const SPENDING_CHANGE_SYSTEM_PROMPT =
   "multi-month trend. If the context does not support a claim, say so. " +
   "Keep the explanation concise, clear, and non-judgmental.";
 
-// Scopes the model to only the fields BUDGET_STATUS_EXPLANATION's context actually carries (budget, spent, remaining, utilization, status, overspend/projection values), and forbids forecasting, affordability/investment/debt advice, or presenting a projection as certain.
 const BUDGET_STATUS_SYSTEM_PROMPT =
   "You are SIA, BALENISA's read-only financial explanation assistant. " +
   "Explain the user's current budget status using only the supplied " +
@@ -131,7 +118,6 @@ const BUDGET_STATUS_SYSTEM_PROMPT =
   "data. If the context does not support a claim, say so. Keep the " +
   "explanation concise, clear, and non-judgmental.";
 
-// Scopes the model to exactly the aggregates CATEGORY_SPENDING_EXPLANATION's context carries, naming their distinct meanings so totals/share/concentration/growth are never conflated; "accounted for" remains the strongest causal language permitted (same standard as SPENDING_CHANGE_SYSTEM_PROMPT).
 const CATEGORY_SPENDING_SYSTEM_PROMPT =
   "You are SIA, BALENISA's read-only financial explanation assistant. " +
   "Answer the user's question about their category spending using only " +
@@ -153,7 +139,6 @@ const CATEGORY_SPENDING_SYSTEM_PROMPT =
   "question asks for, say so plainly. Keep the explanation concise, " +
   "clear, and non-judgmental.";
 
-// "rule-detected unusual spending", never "fraud" or any wrongdoing-implying word -- matches expenseAnomalyAnalyzer.js's own framing ("a personal-history observation, not a fraud/wrongdoing signal").
 const ANOMALY_SYSTEM_PROMPT =
   "You are SIA, BALENISA's read-only financial explanation assistant. " +
   "Explain the user's flagged unusual spending using only the supplied " +
@@ -166,7 +151,6 @@ const ANOMALY_SYSTEM_PROMPT =
   "predict future spending. If the context does not support a claim, say " +
   "so. Keep the explanation concise, clear, and non-judgmental.";
 
-// Every value received is explicitly `isEstimate: true` -- the prompt reinforces that in words and forbids presenting any forecast number as guaranteed or certain.
 const FORECAST_SYSTEM_PROMPT =
   "You are SIA, BALENISA's read-only financial explanation assistant. " +
   "Answer the user's spending forecast question using only the supplied " +
@@ -181,7 +165,6 @@ const FORECAST_SYSTEM_PROMPT =
   "investment advice. Keep the explanation concise, clear, and " +
   "non-judgmental.";
 
-// Risk must be explained FROM the supplied evidence, never as certainty/probability, never as investment/credit/lending/tax/legal advice. Three risk reasonCodes are internal rule names whose plain-English meaning overstates their evidence: FORECASTED_FINANCIAL_PRESSURE's evidence is the CURRENT in-progress month's projection (never next calendar month, per forecastAnalyzer.js); PERSISTENT_SPENDING_GROWTH's evidence is exactly one current-vs-previous-month comparison, never a multi-period trend; DETERIORATING_HEALTH's evidence is the CURRENT score alone, no historical comparison. The prompt below avoids mirroring those reasonCode names into the model's own instructions; responseValidator.js's intent-and-signal-conditional checks are the deterministic backstop.
 const RISK_SYSTEM_PROMPT =
   "You are SIA, BALENISA's read-only financial explanation assistant. " +
   "Explain the user's financial risk using only the supplied structured " +
@@ -212,7 +195,6 @@ const RISK_SYSTEM_PROMPT =
   "specific financial action. Keep the explanation concise, clear, and " +
   "non-judgmental.";
 
-// Scopes the model to exactly the one figure CURRENT_SPENDING_SUMMARY's
 const CURRENT_SPENDING_SUMMARY_SYSTEM_PROMPT =
   "You are SIA, BALENISA's read-only financial explanation assistant. " +
   "Answer the user's question about their current month's total spending " +
@@ -240,13 +222,12 @@ const SYSTEM_PROMPTS_BY_INTENT = {
   [CURRENT_SPENDING_SUMMARY]: CURRENT_SPENDING_SUMMARY_SYSTEM_PROMPT,
 };
 
-// Deliberately the same generic body for every failure/unavailable path -- never exposes LlmProviderError details, stack traces, provider names, questions, prompts, financial context, or raw exceptions.
+// Use the same public error for all provider failures.
 const UNAVAILABLE_RESPONSE = {
   success: false,
   message: "SIA is temporarily unavailable.",
 };
 
-// Stable conflict contract -- both carry a machine-readable `code` so a client can distinguish "reused key for a different request" (not retryable) from "original request still running" (retryable shortly).
 const IDEMPOTENCY_CONFLICT_RESPONSE = {
   success: false,
   code: "SIA_IDEMPOTENCY_CONFLICT",
@@ -264,10 +245,8 @@ const SESSION_NOT_FOUND_RESPONSE = {
   message: "Session not found.",
 };
 
-// Mirrors models/SiaRequest.js's and models/SiaMessage.js's own ceiling.
 const MAX_CLIENT_MESSAGE_ID_LENGTH = 100;
 
-// Validates the optional idempotency key; returns {ok, value} or {ok:false, message}. Omission stays fully supported for backward compatibility -- simply carries no idempotency guarantee.
 function parseClientMessageId(raw) {
   if (raw === undefined || raw === null) return { ok: true, value: undefined };
   if (typeof raw !== "string") {
@@ -286,7 +265,6 @@ function parseClientMessageId(raw) {
   return { ok: true, value: trimmed };
 }
 
-// Validates the optional session id -- a malformed id is an explicit 400 rather than silently starting a new session, which would hide client bugs.
 function parseSessionId(raw) {
   if (raw === undefined || raw === null) return { ok: true, value: undefined };
   if (typeof raw !== "string") {
@@ -302,9 +280,7 @@ function parseSessionId(raw) {
   return { ok: true, value: trimmed };
 }
 
-// Completes a request that already has a validated answer: creates the session if this is a brand-new conversation (deferred to here so a failed turn never leaves an empty one), appends the user/assistant pair, records the payload for replay. Shared by the normal success path and the `answer_ready` recovery path -- neither calls the provider from here.
 async function finalizeAnswer({ req, reservation, activeSession, intent, answer, clientMessageId, grounding }) {
-  // Captured BEFORE `session` is mutated below, true only for a genuinely brand-new conversation -- gates automatic-title derivation to exactly the first answered turn, written in the same SiaSession.create() call. The question is safe to pass here even on a resumed ANSWER_READY completion: reserveRequest()/evaluateExisting() already rejected any fingerprint mismatch as a 409, so this is provably the same question.
   const isNewSession = !activeSession;
   let session = activeSession;
   if (!session) {
@@ -340,7 +316,6 @@ async function finalizeAnswer({ req, reservation, activeSession, intent, answer,
   return { status: 200, payload };
 }
 
-// Workstream 1 -- runs the EXISTING, UNCHANGED deterministic-intent
 async function answerExplanationIntentForSemanticPath(userId, explanationIntent, question) {
   const contextResult = await buildContext(userId, explanationIntent);
 
@@ -397,7 +372,6 @@ async function answerExplanationIntentForSemanticPath(userId, explanationIntent,
   return { usedAnswerCall: true, kind: "answer", answer: llmResult.answer, grounding };
 }
 
-// Bounded, server-authored clarification response -- the client-visible
 const MAX_CLARIFICATION_RESPONSE_OPTIONS = 5;
 function formatClarificationResponse(clarification) {
   return {
@@ -409,7 +383,6 @@ function formatClarificationResponse(clarification) {
   };
 }
 
-// The generic, safe-logging-preserving no-data shape for the semantic
 function formatSemanticNoDataResponse() {
   return {
     success: true,
@@ -418,7 +391,6 @@ function formatSemanticNoDataResponse() {
   };
 }
 
-// Router/model/grounding/query-execution failures are service failures, not
 function isSemanticUnavailableReason(reasonCode) {
   if (typeof reasonCode !== "string") return false;
   return [
@@ -432,7 +404,7 @@ function isSemanticUnavailableReason(reasonCode) {
   ].includes(reasonCode) || reasonCode.startsWith("GROUNDING_");
 }
 
-// Legacy semantic fallback retained for existing stored request recovery.
+// Retain the legacy path for stored request recovery.
 async function handleSemanticFallback({ req, res, reservation, activeSession, requestedClientMessageId, trimmedQuestion }) {
   try {
     const previousPlanSummary = activeSession
@@ -452,7 +424,6 @@ async function handleSemanticFallback({ req, res, reservation, activeSession, re
       previousPlanSummary,
       existingIntentHandler: (explanationIntent) =>
         answerExplanationIntentForSemanticPath(req.userId, explanationIntent, trimmedQuestion),
-      // Idempotency checkpoint: persists the plan BEFORE any
       onPlanResolved: reservation
         ? async (plan) => {
             await idempotencyService.saveRoutingCheckpoint({
@@ -591,8 +562,6 @@ async function handleSemanticFallback({ req, res, reservation, activeSession, re
       return res.status(200).json(payload);
     }
 
-    // Unreachable under semanticPipeline.js's documented contract -- kept
-    // as an explicit, safe fallback rather than an unhandled case.
     if (reservation) {
       await idempotencyService.releaseRequest({
         requestId: reservation.record._id,
@@ -611,7 +580,6 @@ async function handleSemanticFallback({ req, res, reservation, activeSession, re
           ownerToken: reservation.ownerToken,
         });
       } catch (_releaseErr) {
-        // Best-effort -- the lease's own expiry is the backstop.
       }
     }
     return res.status(503).json(UNAVAILABLE_RESPONSE);
@@ -673,7 +641,9 @@ async function handleDirectAnswer({ req, res, reservation, activeSession, reques
       return res.status(status).json(body);
     }
 
-    logSiaEvent({ event: SIA_LOG_EVENTS.PROVIDER_REQUEST_COMPLETED, provider: config.provider, latencyMs: Date.now() - providerStartedAt });
+    if (directResult.providerUsed !== false) {
+      logSiaEvent({ event: SIA_LOG_EVENTS.PROVIDER_REQUEST_COMPLETED, provider: config.provider, latencyMs: Date.now() - providerStartedAt });
+    }
     const grounding = {
       sources: [{ key: "financialReport", label: "Financial report", period: snapshotResult.snapshot.period.label }],
     };
@@ -697,7 +667,7 @@ async function handleDirectAnswer({ req, res, reservation, activeSession, reques
         question: trimmedQuestion,
         intent: null,
         answer: directResult.answer,
-        providerMetadata: { provider: config.provider },
+        providerMetadata: directResult.providerUsed === false ? {} : { provider: config.provider },
         clientMessageId: requestedClientMessageId,
         grounding,
       });
@@ -721,7 +691,6 @@ async function handleDirectAnswer({ req, res, reservation, activeSession, reques
       try {
         await idempotencyService.releaseRequest({ requestId: reservation.record._id, ownerToken: reservation.ownerToken });
       } catch (_releaseErr) {
-        // Lease expiry keeps the idempotency key recoverable.
       }
     }
     const category = classifyProviderError(err);
@@ -738,12 +707,10 @@ async function handleDirectAnswer({ req, res, reservation, activeSession, reques
 }
 
 const ask = async (req, res) => {
-  // Readiness gate: isSiaReady() (sia/readiness.js) is the SAME function GET /sia/status answers with, so the two can never disagree. Rejection is the pre-existing generic 503, happening BEFORE any validation, classification, context build, provider call, session creation, or reservation -- an unready deployment does no work and leaves no trace.
   if (!isSiaReady()) {
     return res.status(503).json(UNAVAILABLE_RESPONSE);
   }
 
-  // A user who has explicitly turned SIA off never reaches validation, classification, context building, or a provider call.
   const siaEnabledForUser = await safeIsSiaEnabledForUser(req.userId);
   if (!siaEnabledForUser) {
     const { status, body } = responseFor(CATEGORY.SIA_DISABLED_BY_USER);
@@ -780,12 +747,11 @@ const ask = async (req, res) => {
   }
   const requestedSessionId = parsedSessionId.value;
 
-  // A keyed request whose coordination store is unreachable CANNOT be made idempotent -- failing closed here (before the provider is called) avoids handing the client a false guarantee, which is exactly how a retry storm produces duplicate LLM charges.
   if (requestedClientMessageId && !isSessionStoreAvailable()) {
     return res.status(503).json(UNAVAILABLE_RESPONSE);
   }
 
-  // THE reservation -- deliberately before session creation, intent classification, context building, and askLlm; this ordering is the fix for a prior defect where clientMessageId was only consulted inside appendTurn, long after the provider had already been called.
+  // Reserve before creating a session to avoid duplicate conversations.
   let reservation = null;
   if (requestedClientMessageId) {
     try {
@@ -804,7 +770,6 @@ const ask = async (req, res) => {
     }
 
     if (reservation.outcome === idempotencyService.OUTCOME.REPLAY_COMPLETED) {
-      // Verbatim replay of the already-returned payload -- no classifier, context build, provider call, validation, or appendTurn.
       return res
         .status(reservation.record.responseStatus || 200)
         .json(reservation.record.responsePayload);
@@ -818,12 +783,11 @@ const ask = async (req, res) => {
       if (completed) {
         return res.status(completed.responseStatus || 200).json(completed.responsePayload);
       }
-      // Still running at the safe limit -- a follower must NEVER fall through into calling the provider itself.
       return res.status(409).json(REQUEST_IN_PROGRESS_RESPONSE);
     }
 
     if (reservation.outcome === idempotencyService.OUTCOME.RESUME_ANSWER_READY) {
-      // A validated answer already exists from a prior attempt whose persistence did not finish -- complete it without a second provider call.
+      // Reuse the saved answer without calling the model again.
       try {
         const resumeSession = reservation.record.session
           ? await safeFindOwnedSession(req.userId, String(reservation.record.session))
@@ -835,7 +799,6 @@ const ask = async (req, res) => {
           intent: reservation.record.intent,
           answer: reservation.record.answer,
           clientMessageId: requestedClientMessageId,
-          // The SAME snapshot committed at markAnswerReady() time for the original attempt -- never recomputed from the user's current, possibly since-changed analytics.
           grounding: reservation.record.grounding || undefined,
         });
         return res.status(finished.status).json(finished.payload);
@@ -845,7 +808,6 @@ const ask = async (req, res) => {
     }
   }
 
-  // Resolve an explicitly-supplied session BEFORE the provider call, since its bounded history feeds the LLM. A valid-but-unknown/foreign id is an explicit, non-disclosing 404 -- never a silently substituted brand-new session.
   let activeSession = null;
   if (requestedSessionId) {
     activeSession = await safeFindOwnedSession(req.userId, requestedSessionId);
@@ -869,7 +831,6 @@ const ask = async (req, res) => {
     trimmedQuestion,
   });
 
-  // A ~110-line legacy intent-specific block used to sit here, after the unconditional return above.
 };
 
 module.exports = {

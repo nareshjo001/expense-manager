@@ -1,6 +1,5 @@
 import { toast } from 'react-toastify';
 
-// Preconfigured react-toastify variants for auth, expense, and income feedback messages.
 const loginSuccessToast = (data = {}) => {
     toast.dismiss();
     toast.success(
@@ -157,20 +156,22 @@ const expenseAddErrorToast = (data = {}) => {
     );
 };
 
-// Phase C -- Expense Mutation Reliability: `isPending` is true when the
-const deleteSuccessToast = (isPending = false) => {
+const deleteSuccessToast = (isPending = false, receiptUnlinkPending = false) => {
+    const message = isPending
+        ? "Expense deleted. Budget and insights are still refreshing."
+        : "Deleted Successfully!";
     toast.dismiss();
     toast.success(
         <div>
         <div style={{ fontSize: '0.9em', marginTop: '4px' }}>
-                {isPending
-                    ? "Expense deleted. Budget and insights are still refreshing."
-                    : "Deleted Successfully!"}
+                {receiptUnlinkPending
+                    ? `${message} We couldn't confirm the receipt was unlinked. Open Receipts to check the link.`
+                    : message}
         </div>
         </div>,
         {
             position: "top-right",
-            autoClose: 3000,
+            autoClose: receiptUnlinkPending ? 9000 : 3000,
             closeOnClick: true,
             pauseOnHover: true,
             draggable: true,
@@ -186,9 +187,6 @@ const deleteSuccessToast = (isPending = false) => {
     );
 };
 
-// OCR-003 -- lets the user know a receipt parsed but some fields look
-// uncertain (low OCR confidence, or no total found), so they know to
-// double-check before saving rather than assuming everything is right.
 const receiptNeedsReviewToast = () => {
     toast.dismiss();
     toast.warning(
@@ -213,7 +211,6 @@ const receiptNeedsReviewToast = () => {
     );
 };
 
-// CAT-001 -- confirms a merchant rule was saved (post-correction prompt or the rule management screen).
 const merchantRuleSaveSuccessToast = () => {
     toast.dismiss();
     toast.success(
@@ -264,7 +261,6 @@ const merchantRuleSaveErrorToast = (data = {}) => {
     );
 };
 
-// CAT-001 -- confirms a merchant rule was deleted from the rule management screen.
 const merchantRuleDeleteSuccessToast = () => {
     toast.dismiss();
     toast.success(
@@ -341,7 +337,6 @@ const deleteErrorToast = () => {
     );
 };
 
-// REC-002-T05 -- recurring-definition lifecycle action feedback.
 const recurringActionSuccessToast = (message) => {
     toast.dismiss();
     toast.success(
@@ -393,7 +388,6 @@ const recurringActionErrorToast = (data = {}) => {
 };
 
 
-// NOT-003-T05 -- notification-preferences save feedback.
 const notificationPreferencesSaveSuccessToast = () => {
     toast.dismiss();
     toast.success(
@@ -444,7 +438,6 @@ const notificationPreferencesSaveErrorToast = (data = {}) => {
     );
 };
 
-// SIA-001-T06 -- SIA enable/disable and "delete my SIA history" feedback.
 const siaPreferenceSaveSuccessToast = (enabled) => {
     toast.dismiss();
     toast.success(
@@ -546,13 +539,6 @@ const siaHistoryDeleteErrorToast = (data = {}) => {
 };
 
 
-// DAT-004 -- financial data export feedback. A "queued" toast for the
-// background/large-export path (the request just landed in the queue; the
-// past-exports list is what actually reflects it going ready, per
-// DataExport.js's own comment on why no separate "ready" toast fires from
-// here), a "download ready" toast for the small/sync path where the file
-// downloaded immediately, and an error toast that maps the contract's
-// errorCode values to a message a user can act on rather than the raw code.
 const EXPORT_ERROR_MESSAGES = {
     INVALID_DOMAIN: "That data type isn't available to export.",
     INVALID_FORMAT: "That export format isn't supported.",
@@ -688,11 +674,6 @@ const exportDeleteErrorToast = (data = {}) => {
     );
 };
 
-// OCR-004 -- receipt inbox action feedback: linking/unlinking a receipt to
-// an expense, saving a review correction, and deleting a receipt. Error
-// toasts map the contract's errorCode values to a message a user can act
-// on, same EXPORT_ERROR_MESSAGES-style lookup exportCreateErrorToast above
-// already uses, falling back to the server's own message or a generic one.
 const RECEIPT_LINK_ERROR_MESSAGES = {
     EXPENSE_NOT_FOUND: "That expense couldn't be found.",
     ALREADY_LINKED_TO_ANOTHER_EXPENSE: "This receipt is already linked to a different expense.",
@@ -902,11 +883,6 @@ const receiptDeleteErrorToast = (data = {}) => {
     );
 };
 
-// OCR-005 -- duplicate-decision feedback: confirming a receipt as new, or
-// linking it to the existing receipt it duplicates. Same
-// success/error-toast shape as the OCR-004 receipt toasts above, falling
-// back to the server's own message when there isn't a friendlier one to
-// show, same as receiptUnlinkErrorToast/receiptDeleteErrorToast.
 const RECEIPT_DUPLICATE_DECISION_MESSAGES = {
     confirmed_new: "Kept as a new receipt.",
     linked_existing: "Linked to the existing receipt.",
@@ -962,20 +938,6 @@ const receiptDuplicateDecisionErrorToast = (data = {}) => {
     );
 };
 
-// IMP-001 -- CSV bulk import feedback: creating a preview session, and
-// committing it. Error toasts map the contract's errorCode values to a
-// message a user can act on, same lookup-by-errorCode shape
-// EXPORT_ERROR_MESSAGES/RECEIPT_LINK_ERROR_MESSAGES above already use,
-// falling back to the server's own message or a generic one.
-//
-// Deliberately NO success/error toast for a single row's accept/skip
-// decision (useDecideImportRowMutation) -- the preview table's own
-// running totals and per-row state already give immediate visible
-// feedback, and a session can have dozens of rows, so a toast per click
-// would stack up and become noise rather than signal (see the "skip
-// toasting per-row if that would be too noisy" guidance this was built
-// against). A row-decision failure surfaces inline instead, the same way
-// the preview table already renders each row's own state.
 const IMPORT_ERROR_MESSAGES = {
     IMPORT_EMPTY_FILE: "That file is empty.",
     IMPORT_TOO_MANY_ROWS: "This file has too many rows -- the limit is 5,000.",

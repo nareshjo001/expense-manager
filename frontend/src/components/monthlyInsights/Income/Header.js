@@ -8,6 +8,8 @@ import "../../common/QueryState.css";
 import IncomeModal from "../../IncomeHandling/IncomeModal";
 import { expenseAddErrorToast } from "../../alertsEffects/toastMessages";
 import { useIncomeSummaryQuery } from "../../../hooks/queries/useIncomeSummaryQuery";
+import { financialYearStartYear } from "../../../hooks/queries/incomePeriod";
+import { currentMonth } from "../../../hooks/useCalendarMonth";
 
 // Falls back to zeroed-out totals until the summary query resolves.
 const DEFAULT_CARD_DATA = {
@@ -42,7 +44,9 @@ export default function Header({ period, setPeriod }) {
     }
   }, [summaryQuery.isError, summaryQuery.error]);
 
-  const currentMonthYear = new Date().toLocaleString('default', {
+  const now = new Date();
+  const startYear = financialYearStartYear(currentMonth(now));
+  const currentMonthYear = now.toLocaleString('default', {
     month: 'long',
     year: 'numeric',
   });
@@ -69,7 +73,7 @@ export default function Header({ period, setPeriod }) {
                   aria-label="Select financial period"
                 >
                   <option value="financial_year">
-                    FY {new Date().getFullYear()} - {String((new Date().getFullYear() + 1) % 100).padStart(2, '0')}
+                    FY {startYear} - {String(startYear + 1).slice(-2)}
                   </option>
                   <option value="current_month">{currentMonthYear}</option>
                 </select>

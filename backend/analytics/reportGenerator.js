@@ -1,3 +1,4 @@
+const { calendarParts } = require("../utils/appCalendar");
 const { createAnalyticsContext } = require("./analyticsContext");
 const { assembleReport } = require("./reportAssembler");
 
@@ -20,12 +21,12 @@ const { CURRENT_REPORT_VERSION } = require("./reportContractVersion");
 const { generateBudgetInsights } = require('../Services/BudgetServices/budgetInsight.service');
 
 const generateReport = async (userId) => {
-  // One immutable timestamp keeps every date-dependent report section in
-  // the same calendar month, even when generation crosses midnight.
+  // Use one timestamp throughout the report to avoid crossing midnight.
   const analysisDate = new Date();
+  const { year, month } = calendarParts(analysisDate);
   const analyticsContext = await createAnalyticsContext(userId, { analysisDate });
 
-  const spendingReport = spendingAnalyzer.analyze(analyticsContext.currentMonthExpenses);
+  const spendingReport = spendingAnalyzer.analyze(analyticsContext.currentMonthExpenses, { asOfDate: analysisDate });
 
   const budgetReport = budgetAnalyzer.analyze({
     history: analyticsContext.budgetHistory,
@@ -63,7 +64,6 @@ const generateReport = async (userId) => {
     habits: monthlyHabitReport,
   });
 
-  // Anomaly detection V1: pure analyzer, fed only provider/context data
   const anomalyReport = expenseAnomalyAnalyzer.analyze({
     currentMonthExpenses: analyticsContext.currentMonthExpenses,
     recentExpensePool: analyticsContext.recentExpensePool,
@@ -71,7 +71,6 @@ const generateReport = async (userId) => {
     monthlyReferenceAmount: budgetReport.hasBudget === true ? budgetReport.budget : null,
   });
 
-  // Forecasting V2: pure, deterministic, explicitly-statistical analyzer.
   const retainedForecastReport = forecastAnalyzer.analyze({
     monthlySeries: analyticsContext.forecastMonthlySeries,
     currentPartialMonthTotal: analyticsContext.forecastCurrentPartialMonthTotal,
@@ -86,14 +85,11 @@ const generateReport = async (userId) => {
     currentMonthBudget: analyticsContext.forecastCurrentMonthBudget,
   });
 
-  // Backward compatible: every existing horizon remains byte-for-byte under
-  // its original key. The redesigned UI reads only this added field.
   const forecastReport = {
     ...retainedForecastReport,
     currentMonthForecast,
   };
 
-  // Deterministic facts the frontend previously recalculated itself (ANL-001-T01 mapping, ANL-001-T02 contract).
   const weeklyChangeReport = weeklyChangeAnalyzer.analyze({
     currentWeekExpenses: analyticsContext.trendData.currentWeek,
     previousWeekExpenses: analyticsContext.trendData.previousWeek,
@@ -124,14 +120,12 @@ const generateReport = async (userId) => {
   };
 
   const metadata = {
-    // Stamped from the single shared constant so reportService.js's
-    // isCurrentReport() check and this generator can never drift apart.
     version: CURRENT_REPORT_VERSION,
     generatedAt: analysisDate.toISOString(),
 
     reportPeriod: {
-      month: analysisDate.getMonth() + 1,
-      year: analysisDate.getFullYear(),
+      month,
+      year,
     },
 
     lastExpenseUpdate: analyticsContext.lastExpenseUpdate ?? null,
@@ -148,7 +142,6 @@ const generateReport = async (userId) => {
     budgetUtilization: budgetReport.utilization,
     budgetStatus: budgetReport.status,
 
-    // Analyze() has always returned `overall`/`risk`, never `healthScore`/`riskLevel`, so these two fields were undefined in every real response.
   };
 
   const assembled = assembleReport({
@@ -181,7 +174,6 @@ const generateReport = async (userId) => {
 
   });
 
-  // Js's new `schemaVersion` field). version` above, so the two can never drift apart.
   return {
     ...assembled,
     schemaVersion: CURRENT_REPORT_VERSION,

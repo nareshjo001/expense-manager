@@ -1,6 +1,7 @@
 const { UserModel, IncomeModel, ExpenseModel } = require('../../config/Schemas');
 const { getFinancialRunwayData, getSavingsRateData, getIncomeDependencyData } = require('../../Services/InsightServices/income.service');
 const { resolvePeriod } = require('../../Services/InsightServices/periodResolver');
+const { dayOrdinal } = require('../../utils/appCalendar');
 const { sumByField } = require('../../utils/aggregationHelpers');
 
 const getInsightsCard = async (req, res) => {
@@ -13,7 +14,8 @@ const getInsightsCard = async (req, res) => {
 
     const { period } = req.body || {};
 
-    const range = resolvePeriod(period);
+    const now = new Date();
+    const range = resolvePeriod(period, now);
 
     if (!range) {
       return res.status(400).json({
@@ -46,18 +48,14 @@ const getInsightsCard = async (req, res) => {
     // Aggregate period totals and the tracking window the runway is based on.
     const totalIncome = sumByField(incomeRecords, 'incomeAmount');
     const totalExpenses = sumByField(expenseRecords, 'expenseAmount');
-        const trackedDays = Math.max(
-      1,
-      Math.ceil(
-        (new Date() - startDate) / (1000 * 60 * 60 * 24)
-      ) + 1
-    );
+    const trackedDays = Math.max(1, dayOrdinal(now) - dayOrdinal(startDate) + 1);
 
     // Derive the three insight cards from the aggregated totals.
     const runwayData = getFinancialRunwayData(
       totalIncome,
       totalExpenses,
-      trackedDays
+      trackedDays,
+      now
     );
 
     const savingsRateData = getSavingsRateData(
@@ -73,7 +71,7 @@ const getInsightsCard = async (req, res) => {
       incomeDependencyData,
     }
 
-    res.json({ success: true, data, message: "Insights card data fetched successfully" });
+    res.json({ success: true, periodStart: range.periodStart, data, message: "Insights card data fetched successfully" });
 
     // Implementation for fetching insights card data
   } catch (error) {

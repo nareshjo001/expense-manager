@@ -1,21 +1,8 @@
 "use strict";
 
-// DAT-004-T04 -- request-lifecycle orchestration for the export feature.
-// This module owns none of the actual row-fetch/serialization logic (that
-// is Services/ExportServices/exportGenerationService.js) and none of the
-// disk I/O for a queued export's file (that is cron/exportGeneration.js
-// for writing, Controllers/Export/download.js for reading) -- it is the
-// thin layer in between that decides sync-vs-queued, creates/reads
-// ExportRequest documents, and enforces per-user ownership on every read.
-//
-// Error convention: every validation/not-found failure is a thrown Error
-// with a `.code` string, reusing exportGenerationService's ERROR_CODES for
-// the domain/format/combination/row-limit cases (so a single source of
-// truth for what those four codes mean exists across both modules) plus
-// one additional NOT_FOUND code of our own for the ownership-scoped reads.
-// Controllers/Export/*.js map `.code` to an HTTP status; nothing in this
-// file talks HTTP.
 const crypto = require("crypto");
+const { removeExportFile } = require("./exportFile");
+const { calendarFormatter } = require("../../utils/calendarDateRange");
 const ExportRequest = require("../../models/ExportRequest");
 const {
   countExportRows,
@@ -33,12 +20,6 @@ const {
   buildExportFileName,
 } = require("../../utils/exportTypes");
 
-// This module's own error codes = exportGenerationService's four codes
-// (re-exported so callers only need one ERROR_CODES import) plus
-// NOT_FOUND, used by the ownership-scoped reads below. Deliberately not
-// distinguishing "wrong owner" from "doesn't exist" -- both map to the
-// same NOT_FOUND code, so a client (or an attacker probing IDs/tokens)
-// gets identical information either way.
 const ERROR_CODES = Object.freeze({
   ...GENERATION_ERROR_CODES,
   NOT_FOUND: "NOT_FOUND",
@@ -65,29 +46,19 @@ function assertValidExportRequest(domain, format) {
   }
 }
 
-// crypto.randomBytes(24) -> 48 hex chars, same cryptographically-random,
-// unguessable-token shape Services/AuthServices/security.service.js and
-// Services/syncRecoveryService.js already use for reset/recovery tokens
-// (base64url there vs hex here only because this token also has to be
-// safe as a bare URL path segment and a filesystem-safe filename --
-// cron/exportGeneration.js writes it straight into a file path -- and hex
-// needs no extra encoding-safety reasoning to guarantee that).
 function generateDownloadToken() {
   return crypto.randomBytes(24).toString("hex");
 }
 
-// Shapes one ExportRequest document for a client response. Deliberately
-// omits filePath (server-side only, never sent to the client -- see
-// models/ExportRequest.js's own comment) and the raw downloadToken;
-// downloadUrl is the only place the token is ever exposed, and only once
-// the file actually exists to serve (status "ready").
 function toSafeShape(doc) {
+  // Show the original date-picker labels even on a different host.
+  const formatter = doc.calendarTimeZone ? calendarFormatter(doc.calendarTimeZone) : null;
   return {
     id: String(doc._id),
     domain: doc.domain,
     format: doc.format,
-    dateFrom: doc.dateFrom,
-    dateTo: doc.dateTo,
+    dateFrom: formatter && doc.dateFrom ? formatter.format(doc.dateFrom) : doc.dateFrom,
+    dateTo: formatter && doc.dateTo ? formatter.format(doc.dateTo) : doc.dateTo,
     status: doc.status,
     rowCount: doc.rowCount,
     sizeBytes: doc.sizeBytes,
@@ -100,18 +71,7 @@ function toSafeShape(doc) {
   };
 }
 
-// Decides sync vs queued and either generates the payload inline or
-// creates a queued ExportRequest for cron/exportGeneration.js to pick up.
-//
-// Row-limit enforcement happens BEFORE anything is created, via
-// countExportRows -- a request that would exceed MAX_EXPORT_ROWS never
-// creates an ExportRequest document and never touches disk, matching
-// generateExportPayload's own "count before fetch" posture in
-// exportGenerationService.js.
-//
-// count === 0 is a valid (empty) export, not an error -- proceeds down
-// whichever path (sync, since 0 < SYNC_ROW_LIMIT) it would normally take.
-async function createExportRequest({ userId, domain, format, dateFrom, dateTo }) {
+async function createExportRequest({ userId, domain, format, dateFrom, dateTo, calendarTimeZone }) {
   assertValidExportRequest(domain, format);
 
   const rowCount = await countExportRows({ userId, domain, dateFrom, dateTo });
@@ -123,7 +83,7 @@ async function createExportRequest({ userId, domain, format, dateFrom, dateTo })
   }
 
   if (rowCount < SYNC_ROW_LIMIT) {
-    const { content, contentType } = await generateExportPayload({ userId, domain, format, dateFrom, dateTo });
+    const { content, contentType } = await generateExportPayload({ userId, domain, format, dateFrom, dateTo, calendarTimeZone });
     const fileName = buildExportFileName(domain, format);
     const downloadToken = generateDownloadToken();
 
@@ -133,6 +93,7 @@ async function createExportRequest({ userId, domain, format, dateFrom, dateTo })
       format,
       dateFrom: dateFrom || null,
       dateTo: dateTo || null,
+      calendarTimeZone,
       status: EXPORT_STATUSES.READY,
       downloadToken,
       fileName,
@@ -151,6 +112,7 @@ async function createExportRequest({ userId, domain, format, dateFrom, dateTo })
     format,
     dateFrom: dateFrom || null,
     dateTo: dateTo || null,
+    calendarTimeZone,
     status: EXPORT_STATUSES.QUEUED,
     downloadToken,
   });
@@ -164,17 +126,11 @@ async function createExportRequest({ userId, domain, format, dateFrom, dateTo })
   };
 }
 
-// Returns the requesting user's own ExportRequest docs, newest first,
-// each in the client-safe shape (see toSafeShape).
 async function listExportRequests({ userId }) {
   const docs = await ExportRequest.find({ userId }).sort({ createdAt: -1 }).lean();
   return docs.map(toSafeShape);
 }
 
-// Ownership-scoped single-document read: the query filters on BOTH _id
-// and userId in one step, so a request that exists but belongs to another
-// user is indistinguishable from one that does not exist at all -- both
-// come back null here and both become the same NOT_FOUND to the caller.
 async function getExportRequestStatus({ userId, id }) {
   const doc = await ExportRequest.findOne({ _id: id, userId }).lean();
   if (!doc) {
@@ -183,18 +139,6 @@ async function getExportRequestStatus({ userId, id }) {
   return toSafeShape(doc);
 }
 
-// Resolves a downloadToken to the on-disk file location, enforcing every
-// condition that must hold for a download to be servable: the token
-// belongs to THIS user (a token guessed or leaked without also matching
-// the requesting user's id fails, same ownership posture as
-// getExportRequestStatus), the request is "ready" (not queued/processing/
-// failed), and it has not yet expired (an expired-but-not-yet-swept file
-// must not be servable even if it is technically still on disk).
-//
-// Pure orchestration -- returns the path, does not read the file itself.
-// Controllers/Export/download.js owns the actual filesystem I/O and
-// streaming, consistent with this module doing no disk access anywhere
-// else either (cron/exportGeneration.js is the only writer).
 async function resolveDownload({ userId, token }) {
   const now = new Date();
   const doc = await ExportRequest.findOne({
@@ -224,26 +168,29 @@ async function resolveDownload({ userId, token }) {
     format: doc.format,
     dateFrom: doc.dateFrom,
     dateTo: doc.dateTo,
+    calendarTimeZone: doc.calendarTimeZone,
   });
 
   return { content, fileName, contentType };
 }
 
+async function finishExportDeletion(doc) {
+  await removeExportFile(doc);
+  await ExportRequest.findOneAndDelete({ _id: doc._id, userId: doc.userId, deletePending: true });
+}
+
 async function deleteExportRequest({ userId, id }) {
-  const doc = await ExportRequest.findOneAndDelete({ _id: id, userId });
+  // Revoke the download and any active worker claim together.
+  const doc = await ExportRequest.findOneAndUpdate(
+    { _id: id, userId },
+    { $set: { status: EXPORT_STATUSES.EXPIRED, deletePending: true } },
+    { returnDocument: "before" }
+  );
   if (!doc) {
     throw makeError(`deleteExportRequest: no export request "${id}" for this user.`, ERROR_CODES.NOT_FOUND);
   }
 
-  if (doc.filePath) {
-    try {
-      const fsPromises = require("fs/promises");
-      await fsPromises.unlink(doc.filePath);
-    } catch {
-      // file may already be removed or missing
-    }
-  }
-
+  await finishExportDeletion(doc);
   return { id: String(doc._id), success: true };
 }
 
@@ -254,4 +201,6 @@ module.exports = {
   getExportRequestStatus,
   resolveDownload,
   deleteExportRequest,
+  finishExportDeletion,
+  generateDownloadToken,
 };
