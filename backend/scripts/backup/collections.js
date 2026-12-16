@@ -1,6 +1,6 @@
 "use strict";
 
-// Md), resolved from its table's model-registration names down to the REAL MongoDB collection names mongodump/mongorestore actually operate on.
+// Include both GridFS collections so receipt links resolve after recovery.
 const AUTHORITATIVE_COLLECTIONS = Object.freeze([
   Object.freeze({ label: "users", collection: "users" }),
   Object.freeze({ label: "expenses", collection: "expenses" }),
@@ -9,6 +9,14 @@ const AUTHORITATIVE_COLLECTIONS = Object.freeze([
   Object.freeze({ label: "mlFeedback", collection: "mlfeedbacks" }),
   Object.freeze({ label: "RecurringExpense", collection: "recurringexpenses" }),
   Object.freeze({ label: "MerchantCategoryRule", collection: "merchantcategoryrules" }),
+  Object.freeze({ label: "CategoryBudget", collection: "categorybudgets" }),
+  Object.freeze({ label: "NotificationPreference", collection: "notificationpreferences" }),
+  Object.freeze({ label: "AiSummaryPreference", collection: "aisummarypreferences" }),
+  Object.freeze({ label: "SiaPreference", collection: "siapreferences" }),
+  Object.freeze({ label: "MigrationLedger", collection: "migrationledgers" }),
+  Object.freeze({ label: "Receipt", collection: "receipts" }),
+  Object.freeze({ label: "ReceiptFiles", collection: "receipts.files" }),
+  Object.freeze({ label: "ReceiptChunks", collection: "receipts.chunks" }),
 ]);
 
 function authoritativeCollectionNames() {

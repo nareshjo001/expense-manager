@@ -18,10 +18,30 @@ class RestoreSafetyError extends Error {
   }
 }
 
-// The fail-closed safety gate this whole script exists to have.
-function assertSafeRestoreTarget(env = process.env) {
+function databaseName(uri) {
+  try {
+    const name = extractDbName(uri);
+    if (name && new MongoClient(uri).options.dbName === name) return name;
+  } catch {
+    // Never include connection strings in validation errors.
+  }
+  throw new RestoreSafetyError("An explicit, valid database name is required for restore isolation.");
+}
+
+async function assertEmptyTarget(uri) {
+  const client = new MongoClient(uri, { readPreference: "primary" });
+  try {
+    await client.connect();
+    const existing = await client.db().listCollections({}, { nameOnly: true, authorizedCollections: false }).hasNext();
+    if (existing) throw new RestoreSafetyError("Restore requires a fresh, empty target database.");
+  } finally {
+    await client.close();
+  }
+}
+
+function assertSafeRestoreTarget(env = process.env, archiveDbName) {
   const target = typeof env.RESTORE_TARGET_MONGO_CONN === "string" ? env.RESTORE_TARGET_MONGO_CONN.trim() : "";
-  const production = typeof env.MONGO_CONN === "string" ? env.MONGO_CONN : "";
+  const production = typeof env.MONGO_CONN === "string" ? env.MONGO_CONN.trim() : "";
 
   if (target === "") {
     logEvent({ level: "error", scope: "backup-restore", event: "restore_refused_no_target" });
@@ -39,7 +59,13 @@ function assertSafeRestoreTarget(env = process.env) {
     );
   }
 
-  logEvent({ level: "info", scope: "backup-restore", event: "restore_target_confirmed_safe" });
+  const name = databaseName(target).toLowerCase();
+  const protectedNames = new Set(["admin", "local", "config"]);
+  if (production) protectedNames.add(databaseName(production).toLowerCase());
+  if (archiveDbName) protectedNames.add(archiveDbName.toLowerCase());
+  if (protectedNames.has(name)) {
+    throw new RestoreSafetyError("Restore requires a database name distinct from the source and system databases.");
+  }
   return target;
 }
 
@@ -82,11 +108,11 @@ async function restoreBackup({ manifest, env = process.env } = {}) {
     throw new Error("restoreBackup requires a manifest with an archiveFileName.");
   }
 
-  const targetConn = assertSafeRestoreTarget(env);
-  const targetDbName = extractDbName(targetConn);
-  if (!targetDbName) {
-    throw new Error("Could not determine a database name from RESTORE_TARGET_MONGO_CONN.");
+  if (typeof manifest.mongoDbName !== "string" || !manifest.mongoDbName.trim()) {
+    throw new RestoreSafetyError("Missing source database name in backup manifest.");
   }
+  const targetConn = assertSafeRestoreTarget(env, manifest.mongoDbName);
+  const targetDbName = extractDbName(targetConn);
 
   const encryptionKey = env.BACKUP_ENCRYPTION_KEY;
   const destination = resolveDestination(env);
@@ -118,6 +144,8 @@ async function restoreBackup({ manifest, env = process.env } = {}) {
       );
     }
 
+    await assertEmptyTarget(targetConn);
+    logEvent({ level: "info", scope: "backup-restore", event: "restore_target_confirmed_safe" });
     const restoreOutput = await withTempMongoConfig(targetConn, async (configPath) =>
       spawnProcess(
         "mongorestore",
@@ -205,6 +233,7 @@ if (require.main === module) {
 module.exports = {
   RestoreSafetyError,
   assertSafeRestoreTarget,
+  assertEmptyTarget,
   buildMongorestoreArgs,
   parseRestoredDocumentCount,
   verifyRestoredCounts,

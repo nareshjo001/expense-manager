@@ -118,6 +118,14 @@ jobs:
                 { email: 'ci-fixture-2@example.com', createdAt: new Date() },
               ]);
               await client.db().collection('expenses').insertOne({ expenseAmount: 42, expenseAmountMinor: 4200, createdAt: new Date() });
+              const db = client.db();
+              for (const name of ['categorybudgets', 'notificationpreferences', 'aisummarypreferences', 'siapreferences', 'migrationledgers']) {
+                await db.collection(name).insertOne({ marker: name });
+              }
+              const bucket = new (require('mongodb').GridFSBucket)(db, { bucketName: 'receipts' });
+              const upload = bucket.openUploadStream('fixture.bin');
+              await require('node:stream/promises').pipeline(require('node:stream').Readable.from([Buffer.from('fixture bytes')]), upload);
+              await db.collection('receipts').insertOne({ storageKey: String(upload.id) });
               await client.close();
             })();
           "
@@ -158,6 +166,25 @@ jobs:
       # no separate check needed.
       - name: Run verifyBackupRestore.js -- isolated restore + count check (OPS-002-T05/T07)
         run: node scripts/backup/verifyBackupRestore.js
+
+      - name: Verify restored settings, budget, migration history and receipt bytes
+        run: |
+          node <<'NODE'
+          const { MongoClient, GridFSBucket, ObjectId } = require('mongodb');
+          const assert = require('node:assert/strict');
+          const client = new MongoClient(process.env.RESTORE_TARGET_MONGO_CONN);
+          (async () => {
+            const db = client.db();
+            for (const name of ['categorybudgets', 'notificationpreferences', 'aisummarypreferences', 'siapreferences', 'migrationledgers']) {
+              assert.equal(await db.collection(name).countDocuments({ marker: name }), 1);
+            }
+            const receipt = await db.collection('receipts').findOne();
+            const bucket = new GridFSBucket(db, { bucketName: 'receipts' });
+            const chunks = [];
+            for await (const chunk of bucket.openDownloadStream(new ObjectId(receipt.storageKey))) chunks.push(chunk);
+            assert.equal(Buffer.concat(chunks).toString(), 'fixture bytes');
+          })().finally(() => client.close());
+          NODE
 
       # OPS-002-T06 step 5 -- APPLICATION-LEVEL RECONCILIATION.
       #

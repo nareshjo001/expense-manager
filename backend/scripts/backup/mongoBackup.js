@@ -10,7 +10,7 @@ const { AUTHORITATIVE_COLLECTIONS } = require("./collections");
 const { extractDbName, withTempMongoConfig } = require("./mongoUri");
 const { encryptFile, CIPHER, PBKDF2_ITERATIONS } = require("./encryption");
 const { resolveDestination } = require("./destination");
-const { newManifestId } = require("./manifest");
+const { newManifestId, signManifest } = require("./manifest");
 const { planRetention, retentionCountFromEnv } = require("./retention");
 const { spawnProcess } = require("./processRunner");
 
@@ -114,8 +114,9 @@ async function performBackup({
       integrity: { algorithm: hmacAlgorithm, hex: hmacHex },
       encryption: { cipher: CIPHER, kdf: "pbkdf2", iterations: PBKDF2_ITERATIONS },
       tool: "mongodump-per-collection-loop",
-      scriptVersion: 1,
+      scriptVersion: 2,
     };
+    manifest.signature = signManifest(manifest, mongoConn, encryptionKey);
     destination.writeManifest(manifest);
 
     const pruneResult = pruneDestination(destination, env);
