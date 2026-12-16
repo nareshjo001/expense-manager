@@ -2,21 +2,22 @@ name: BUG-006 Production Backup
 
 on:
   schedule:
-    # Daily, per ADR-0005's provisional <=24h RPO target. Offset from
-    # backup.yml's own CI-smoke-test schedule (03:00 UTC) so the two
-    # never land on the same minute -- they run in unrelated
-    # environments (one throwaway, one real), so this is just
-    # housekeeping, not a correctness requirement.
-    - cron: "30 3 * * *"
+    # Allow for scheduler delays and missed runs within the 24-hour target.
+    - cron: "17 3,11,19 * * *"
   workflow_dispatch:
 
 permissions:
   contents: read
 
+concurrency:
+  group: production-mongo-backup
+  cancel-in-progress: false
+
 jobs:
   backup:
     name: Run encrypted backup against production (BUG-006)
     runs-on: ubuntu-latest
+    timeout-minutes: 60
     # HONESTY NOTE, mirroring backup.yml's own: unlike that workflow,
     # THIS job does reach a real production database -- MONGO_CONN
     # below is a repo secret pointing at the real Atlas cluster
@@ -80,14 +81,13 @@ jobs:
 
       - name: Verify a manifest and encrypted archive were actually written
         run: |
-          node -e "
-            const { listManifestsSync } = require('./scripts/backup/manifest');
-            const manifests = listManifestsSync(process.env.BACKUP_DESTINATION_DIR);
-            if (manifests.length < 1) { throw new Error('expected at least 1 manifest, found ' + manifests.length); }
-            const m = manifests[0];
-            console.log('backupId=' + m.backupId + ' createdAt=' + m.createdAt + ' collections=' + m.collections.length);
-            console.log('production backup OK');
-          "
+          node <<'NODE'
+          const { isRecentBackupAvailable } = require('./scripts/backup/checkRecentBackup');
+          isRecentBackupAvailable({ maxAgeHours: 1 }).then(ok => {
+            if (!ok) throw new Error('Encrypted production backup failed verification');
+            console.log('Production backup integrity verified');
+          });
+          NODE
 
       # This upload IS the backup destination (see the job-level comment
       # above) -- GitHub prunes it automatically after retention-days,

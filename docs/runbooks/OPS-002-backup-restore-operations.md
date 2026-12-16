@@ -8,7 +8,7 @@ procedure), and T07 (recurring restore verification + alerts). Builds on
 
 ## What is backed up
 
-The 7 collections ADR-0002 classifies as authoritative. **Important:**
+The original seven collections plus eight durable collections added since ADR-0002.
 ADR-0002's table lists mongoose *model registration names*, not the real
 MongoDB collection names -- `backend/scripts/backup/collections.js` is
 the verified, single source of truth for the real names mongodump and
@@ -23,6 +23,14 @@ mongorestore actually use:
 | `mlFeedback` | `mlfeedbacks` |
 | `RecurringExpense` | `recurringexpenses` |
 | `MerchantCategoryRule` | `merchantcategoryrules` |
+| Category limits | `categorybudgets` |
+| Receipt records and GridFS | `receipts`, `receipts.files`, `receipts.chunks` |
+| Preferences | `notificationpreferences`, `aisummarypreferences`, `siapreferences` |
+| Applied migrations | `migrationledgers` |
+
+Before reconnecting users, reconcile the restored ledger with the code version,
+apply outstanding deletions and retention rules, and verify linked receipt bytes.
+Older archives restore only the collections they contain.
 
 Everything else (Redis, `Report`, `PendingSync`, `RefreshSession`,
 `SiaRequest`, `DeviceToken`, `Notification`, `SiaSession`, `SiaMessage`)
@@ -34,7 +42,7 @@ is out of scope -- see ADR-0002 for why.
 |---|---|---|
 | `MONGO_CONN` | `mongoBackup.js` | Source database to back up. Same variable the app itself uses (`backend/config/db.js`). Never read by `mongoRestore.js`/`verifyBackupRestore.js` except to *compare against* `RESTORE_TARGET_MONGO_CONN` -- never as a connection target in those scripts. |
 | `BACKUP_ENCRYPTION_KEY` | all three scripts | Passphrase used for the backup archive's encryption and its HMAC integrity check. **This code never generates, stores, or defaults this value.** Must be at least 32 characters. Losing it means the encrypted archives are permanently unreadable -- store it in a real secrets manager, not in this repo or in CI logs. |
-| `RESTORE_TARGET_MONGO_CONN` | `mongoRestore.js`, `verifyBackupRestore.js` | The **only** database a restore is ever allowed to write into. Must be set, non-empty, and different from `MONGO_CONN` (a plain string compare) -- the script refuses to run otherwise. Point it at a genuinely disposable/scratch database. |
+| `RESTORE_TARGET_MONGO_CONN` | `mongoRestore.js`, `verifyBackupRestore.js` | The **only** database a restore is ever allowed to write into. Use a fresh, empty scratch database with permission to list all its collections. Give it a unique name even on a separate server. Restrict write access to this scratch database. |
 | `BACKUP_DESTINATION_DIR` | all three scripts | Local filesystem directory backups are read from/written to. Defaults to `backend/scripts/backup/.backups` if unset. **This is local disk only** -- see "What is NOT done here" below. |
 | `BACKUP_DESTINATION_TRANSPORT` | all three scripts | Defaults to `local-fs` (the only implemented transport). Any other value throws immediately rather than silently falling back. |
 | `BACKUP_RETENTION_COUNT` | `mongoBackup.js` | Defaults to 35 (ADR-0005's provisional target). Count-based: the newest N backups are kept, everything older is pruned after each successful run. |
@@ -53,7 +61,7 @@ BACKUP_ENCRYPTION_KEY="a-long-random-passphrase-at-least-32-chars" \
 node scripts/backup/mongoBackup.js
 ```
 
-Dumps the 7 authoritative collections (one `mongodump` invocation per
+Dumps the 15 authoritative collections (one `mongodump` invocation per
 collection), tars and gzips the dump, encrypts it, writes it plus a JSON
 manifest sidecar to `BACKUP_DESTINATION_DIR`, then prunes anything past
 the retention count.
@@ -68,7 +76,7 @@ node scripts/backup/mongoRestore.js [--backup-id <id>]
 
 Restores the most recent backup by default (or a specific one via
 `--backup-id`, matching a manifest's `backupId`). Refuses immediately if
-`RESTORE_TARGET_MONGO_CONN` is unset, empty, or equal to `MONGO_CONN`.
+the target name is missing, reserved, or matches the configured or archived source name (case-insensitive). The restore also refuses an occupied target or a failed collection listing before writing. Use a new scratch database for every attempt.
 Verifies restored document counts per collection against the manifest and
 exits non-zero on any mismatch.
 
@@ -103,7 +111,7 @@ real production database.** They prove the scripts function correctly
 end-to-end; they do not by themselves constitute a production backup
 schedule. See the next section.
 
-- **`.github/workflows/backup-production.yml`** (daily, `workflow_dispatch`
+- **`.github/workflows/backup-production.yml`** (03:17, 11:17 and 19:17 UTC, `workflow_dispatch`
   also available): **this one IS the real thing.** Runs `mongoBackup.js`
   against the actual production database (`MONGO_CONN` sourced from the
   `PROD_MONGO_CONN` repo secret, not the ephemeral service containers the
@@ -112,6 +120,20 @@ schedule. See the next section.
   for exactly what to configure, and its caveats.
 
 ## Production backup pipeline (BUG-006)
+
+Three runs per day leave room for scheduling delays. Only verified archives
+are uploaded. A separate `backup-freshness.yml` check runs every two hours
+at minute 47 using read-only Actions metadata. It fails if no recent nonempty,
+unexpired production artifact is visible, the API is unavailable or the latest
+upload is at least 18 hours old. At 24 hours it reports the recovery target
+has been reached. Monitor failed Actions runs and enable workflow notifications.
+Check the failed run, correct the cause and start a manual production backup
+if authorized. Confirm the new upload and rerun the age check.
+
+Both workflows depend on GitHub Actions scheduling. An independent external
+monitor is needed to detect an outage of Actions itself. The schedule increases
+read traffic and artifact storage. Monitor the repository quota.
+
 
 `backup-production.yml` closes the gap the two sections above describe:
 production now has a real, scheduled, encrypted backup. Two things to
@@ -148,6 +170,12 @@ any other tool that calls `isRecentBackupAvailable()`), you must:
    its manifest, exactly what `mongoBackup.js` would have written to
    `BACKUP_DESTINATION_DIR` directly).
 3. Point the gate/removal script at that folder: `BACKUP_DESTINATION_DIR=<that folder>` in its environment.
+
+4. Supply the original backup key via the protected environment and set
+   `MONGO_CONN` to the migration source. The gate verifies the signed source,
+   timestamp, collection inventory and encrypted file. A changed seed list or
+   replica set requires fresh evidence. Older unsigned manifests remain
+   restorable with the original key but cannot authorize a migration.
 
 This is a real, if annoying, manual step -- automating it (e.g. a small
 script that lists artifacts via GitHub's REST API and downloads the
@@ -205,7 +233,7 @@ schedule's frequency.
   single `--nsInclude` glob invocation -- see
   `backend/scripts/backup/mongoBackup.js`'s header comment for why (both
   approaches end up listing every included collection explicitly to stay
-  scoped to just the 7 authoritative ones; the loop is simpler to reason
+  scoped to just the 15 authoritative ones; the loop is simpler to reason
   about and test one collection's argv at a time).
 - **`mongorestore` is pointed at the archive's per-database directory,
   with an explicit `--db` naming the TARGET database** -- not at the
@@ -239,6 +267,6 @@ schedule's frequency.
   OPS-002-T03. It delegates to
   `backend/scripts/backup/checkRecentBackup.js`, which checks whether the
   newest manifest at the configured destination is within
-  `BACKUP_FRESHNESS_MAX_AGE_HOURS`. Signature and fail-closed default are
+  `BACKUP_FRESHNESS_MAX_AGE_HOURS` and authenticates the archive and manifest. The API and fail-closed default are
   unchanged -- any error (including "no manifests exist yet") still
   resolves to `false`.

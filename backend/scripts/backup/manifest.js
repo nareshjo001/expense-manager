@@ -2,6 +2,9 @@
 
 // Json manifest pattern: atomic temp-file-then-rename write, one small JSON document per artifact, so a reader can never observe a partially-written manifest mid-write.
 const fs = require("fs");
+const crypto = require("crypto");
+const { MongoClient } = require("mongodb");
+const { assertValidKey, deriveHmacKey } = require("./encryption");
 const path = require("path");
 
 const MANIFEST_SUFFIX = ".manifest.json";
@@ -67,7 +70,19 @@ function newManifestId(now = new Date()) {
   return now.toISOString().replace(/[:.]/g, "-");
 }
 
+// Bind migration evidence to the source without storing credentials or server names.
+function signManifest(manifest, mongoConn, key) {
+  assertValidKey(key);
+  const { dbName, hosts, srvHost, replicaSet } = new MongoClient(mongoConn).options;
+  const source = [srvHost || hosts.map(host => host.toString()).sort(), replicaSet, dbName];
+  const { backupId, createdAt, mongoDbName, collections, archiveFileName, integrity, encryption, scriptVersion } = manifest;
+  const evidence = [source, backupId, createdAt, mongoDbName, collections, archiveFileName, integrity, encryption, scriptVersion];
+  return crypto.createHmac("sha256", deriveHmacKey(key))
+    .update("balensia-backup-manifest-v2\0").update(JSON.stringify(evidence)).digest("hex");
+}
+
 module.exports = {
+  signManifest,
   MANIFEST_SUFFIX,
   manifestFileName,
   writeManifestSync,

@@ -9,6 +9,7 @@
 const {
   RestoreSafetyError,
   assertSafeRestoreTarget,
+  assertEmptyTarget,
   buildMongorestoreArgs,
   parseRestoredDocumentCount,
 } = require("../scripts/backup/mongoRestore");
@@ -60,17 +61,36 @@ describe("assertSafeRestoreTarget", () => {
     expect(assertSafeRestoreTarget({ RESTORE_TARGET_MONGO_CONN: `  ${target}  ` })).toBe(target);
   });
 
-  test("only differing whitespace around an otherwise-identical connection string still refuses (compares trimmed target against raw MONGO_CONN)", () => {
-    const conn = "mongodb://prod-host:27017/expense_manager";
-    // RESTORE_TARGET_MONGO_CONN is trimmed before comparison, but
-    // MONGO_CONN is compared as-is -- so a MONGO_CONN with incidental
-    // surrounding whitespace would NOT be treated as equal to a trimmed
-    // target with the same core value. Documented here as the actual,
-    // intentionally simple behavior (a plain string compare, per the
-    // task spec) rather than a fuzzy/normalized one.
-    expect(() => assertSafeRestoreTarget({ MONGO_CONN: conn, RESTORE_TARGET_MONGO_CONN: conn })).toThrow(
-      RestoreSafetyError
-    );
+  test("protects source and system databases and requires a provably empty destination", async () => {
+    const MONGO_CONN = "  mongodb://prod-host:27017/expense_manager  ";
+    for (const target of [
+      MONGO_CONN.trim(), "mongodb://prod-host/expense_manager?retryWrites=false",
+      "mongodb://alias/EXPENSE_MANAGER", "mongodb://other@alias/expense%5Fmanager",
+      "mongodb+srv://alias.example.com/expense_manager", "mongodb://host/admin",
+      "mongodb://host/config", "mongodb://host/local", "mongodb://host/", "malformed",
+    ]) {
+      expect(() => assertSafeRestoreTarget({ MONGO_CONN, RESTORE_TARGET_MONGO_CONN: target }))
+        .toThrow(RestoreSafetyError);
+    }
+    const uri = "mongodb://localhost/scratch";
+    expect(() => assertSafeRestoreTarget({ RESTORE_TARGET_MONGO_CONN: uri }, "scratch"))
+      .toThrow(RestoreSafetyError);
+    const { MongoClient } = require("mongodb");
+    const hasNext = jest.fn().mockResolvedValueOnce(true).mockRejectedValueOnce(new Error("denied"))
+      .mockResolvedValueOnce(false);
+    const connect = jest.spyOn(MongoClient.prototype, "connect").mockResolvedValue();
+    const db = jest.spyOn(MongoClient.prototype, "db").mockReturnValue({ listCollections: () => ({ hasNext }) });
+    const close = jest.spyOn(MongoClient.prototype, "close").mockResolvedValue();
+    try {
+      await expect(assertEmptyTarget(uri)).rejects.toThrow(RestoreSafetyError);
+      await expect(assertEmptyTarget(uri)).rejects.toThrow("denied");
+      await expect(assertEmptyTarget(uri)).resolves.toBeUndefined();
+      expect(close).toHaveBeenCalledTimes(3);
+    } finally {
+      connect.mockRestore();
+      db.mockRestore();
+      close.mockRestore();
+    }
   });
 });
 
