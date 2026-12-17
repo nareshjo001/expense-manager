@@ -21,18 +21,24 @@ const MISMATCH_SAMPLE_LIMIT = 20;
 async function verifyCollectionField({ db, collection, legacyField, minorField }) {
   const coll = db.collection(collection);
   const cursor = coll.find(
-    { [legacyField]: { $exists: true, $type: "number" }, [minorField]: { $exists: true, $type: "number" } },
+    {},
     { projection: { [legacyField]: 1, [minorField]: 1 } }
   );
 
   let checked = 0;
+  let missingMinor = 0;
   let mismatches = 0;
   const mismatchSamples = [];
 
   // eslint-disable-next-line no-restricted-syntax
   for await (const doc of cursor) {
+    if (!Number.isSafeInteger(doc[minorField])) {
+      missingMinor += 1;
+      continue;
+    }
+    if (!Object.hasOwn(doc, legacyField)) continue;
     checked += 1;
-    const expectedMinor = toMinorUnits(doc[legacyField]);
+    const expectedMinor = Number.isFinite(doc[legacyField]) ? toMinorUnits(doc[legacyField]) : null;
     if (expectedMinor !== doc[minorField]) {
       mismatches += 1;
       if (mismatchSamples.length < MISMATCH_SAMPLE_LIMIT) {
@@ -45,11 +51,6 @@ async function verifyCollectionField({ db, collection, legacyField, minorField }
       }
     }
   }
-
-  const missingMinor = await coll.countDocuments({
-    [legacyField]: { $exists: true, $type: "number" },
-    [minorField]: { $exists: false },
-  });
 
   return { collection, legacyField, minorField, checked, mismatches, missingMinor, mismatchSamples };
 }

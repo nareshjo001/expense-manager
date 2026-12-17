@@ -1,3 +1,4 @@
+const { readRupees } = require('../../utils/money');
 const { UserModel, IncomeModel } = require('../../config/Schemas');
 const { synchronizeAfterMutation, reserve, abandon } = require('../../Services/syncRecoveryService');
 
@@ -31,7 +32,7 @@ const isSameIncomePayload = (stored, incoming) => {
 
   const sourceMatches =
     String(stored.incomeSource ?? '').trim() === String(incoming.incomeSource ?? '').trim();
-  const amountMatches = Number(stored.incomeAmount) === Number(incoming.incomeAmount);
+  const amountMatches = Number(stored.incomeAmount ?? readRupees(stored, 'incomeAmount')) === Number(incoming.incomeAmount);
 
   const storedDate = new Date(stored.incomeDate);
   const incomingDate = new Date(incoming.incomeDate);

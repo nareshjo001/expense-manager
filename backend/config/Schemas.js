@@ -81,11 +81,12 @@ const expenseSchema = new Schema({
     },
     expenseAmount: {
         type: Number,
-        required: true
+        required: function () { return !Number.isSafeInteger(this.expenseAmountMinor); }
     },
     expenseAmountMinor: {
         type: Number,
-        required: false,
+        min: 1,
+        validate: Number.isSafeInteger,
     },
     expenseDate: {
         type: Date,
@@ -152,20 +153,22 @@ const budgetSchema = new Schema({
     budget: {
         type: Number,
         min: 0,
-        required: true,
+        required: function () { return !Number.isSafeInteger(this.budgetMinor); },
     },
     budgetMinor: {
         type: Number,
-        required: false,
+        min: 0,
+        validate: Number.isSafeInteger,
     },
     spent: {
         type: Number,
         min: 0,
-        required: true
+        required: function () { return !Number.isSafeInteger(this.spentMinor); }
     },
     spentMinor: {
         type: Number,
-        required: false,
+        min: 0,
+        validate: Number.isSafeInteger,
     },
     syncRevision: {
         type: Number,
@@ -278,11 +281,12 @@ const IncomeSchema = new mongoose.Schema({
     },
     incomeAmount: {
         type: Number,
-        required: true
+        required: function () { return !Number.isSafeInteger(this.incomeAmountMinor); }
     },
     incomeAmountMinor: {
         type: Number,
-        required: false,
+        min: 1,
+        validate: Number.isSafeInteger,
     },
     incomeDate: {
         type: Date,

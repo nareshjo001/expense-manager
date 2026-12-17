@@ -17,6 +17,7 @@ function toPublicShape(doc) {
     expenseName: plain.expenseName,
     expenseCategory: plain.expenseCategory,
     expenseAmount: plain.expenseAmount,
+    expenseAmountMinor: plain.expenseAmountMinor,
     status: plain.status,
     recurrenceFrequency: plain.recurrenceFrequency,
     lastLoggedDate: plain.lastLoggedDate,

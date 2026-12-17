@@ -49,10 +49,11 @@ function runGroup(docs, groupStage) {
       const [op, arg] = Object.entries(expr)[0];
       if (op === "$sum") {
         if (arg === 1) out[field] = group.__docs.length;
-        else if (arg.$trunc) {
+        else if (arg.$ifNull?.[0]?.$trunc) {
           // Simulate the per-row decimal conversion in expenseTotalStages.
-          const { toMinorUnits } = require("../utils/money");
-          out[field] = group.__docs.reduce((sum, d) => sum + toMinorUnits(d.expenseAmount), 0);
+          const { readMinor } = require("../utils/money");
+          const key = arg.$ifNull[1].$toDecimal.slice(1, -5);
+          out[field] = group.__docs.reduce((sum, d) => sum + readMinor(d, key), 0);
         }
         else if (typeof arg === "string" && arg.startsWith("$")) {
           out[field] = group.__docs.reduce((sum, d) => sum + (Number(d[arg.slice(1)]) || 0), 0);
@@ -200,7 +201,7 @@ describe("backend/sia/financialQueryService", () => {
 
     it("reports a real configured budget distinctly from the no-budget case", async () => {
       const service = loadServiceWithFixtures({
-        budgets: [{ userId: userA, month: "Aug 2026", budget: 10000, spent: 2500 }],
+        budgets: [{ userId: userA, month: "Aug 2026", budgetMinor: 1000000, spentMinor: 250000 }],
       });
       const result = await service.getBudgetSnapshot(userA, { year: 2026, month: 8 });
       expect(result.hasData).toBe(true);
@@ -266,7 +267,7 @@ describe("backend/sia/financialQueryService", () => {
     it("computes NET_CASH_FLOW as income total minus expense total for the same period", async () => {
       const service = loadServiceWithFixtures({
         expenses: [expense(userA, "Groceries", 400, "2026-08-05T00:00:00.000Z")],
-        incomes: [income(userA, 1000, "2026-08-01T00:00:00.000Z")],
+        incomes: [{ ...income(userA, 1000, "2026-08-01T00:00:00.000Z"), incomeAmount: undefined, incomeAmountMinor: 100000 }],
       });
       const result = await service.getNetCashFlow(userA, AUG_2026);
       expect(result.hasData).toBe(true);

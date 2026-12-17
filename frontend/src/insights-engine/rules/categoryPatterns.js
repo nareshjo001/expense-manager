@@ -1,3 +1,4 @@
+import { expenseRupees, expenseTotalMinor } from "../../utils/money";
 import { calculateMedian } from "../statistics/statsCalculation";
 
 // Category-spend business rules: dominant/top category detection, spike/habit classification, and yearly stability/concentration.
@@ -57,7 +58,7 @@ const habitOrSpike = (dominant, pastThreeMonths) => {
     const pastTotals = pastThreeMonths.map(({ categories }) => {
         const group = categories[dominant.category] || [];
         return Array.isArray(group)
-        ? group.reduce((sum, e) => sum + Number(e.expenseAmount || 0), 0)
+        ? expenseTotalMinor(group) / 100
         : 0;
     });
 
@@ -112,7 +113,7 @@ const detectMicroTransactions = (expensesByCategory = {}) => {
   const categoryExpenses = expensesByCategory[categoryWithMostTransactions];
 
   const amounts = categoryExpenses
-    .map(exp => Number(exp.expenseAmount || 0))
+    .map(expenseRupees)
     .filter(val => val > 0);
 
   const n = amounts.length;
@@ -185,13 +186,11 @@ const yearlyCategoryStablity = (expenses, top) => {
   let totalMonthsWithSpend = 0;
 
   const sumExpenses = (list = []) =>
-      list.reduce((sum, e) => sum + Number(e.expenseAmount || 0), 0);
+      expenseTotalMinor(list) / 100;
 
   Object.values(grouped).forEach(monthCategories => {
     // Tj = total spend of month
-    const Tj = Object.values(monthCategories)
-      .flat()
-      .reduce((sum, e) => sum + Number(e.expenseAmount || 0), 0);
+    const Tj = sumExpenses(Object.values(monthCategories).flat());
 
     if (Tj === 0) return;
 
@@ -285,10 +284,7 @@ export const categorySpend = ({
             ([category, groupList]) => ({
             category,
             total: Array.isArray(groupList)
-                ? groupList.reduce(
-                    (sum, exp) => sum + Number(exp.expenseAmount || 0),
-                    0
-                )
+                ? expenseTotalMinor(groupList) / 100
                 : 0,
             })
         );

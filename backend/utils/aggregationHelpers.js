@@ -1,17 +1,31 @@
 "use strict";
 
-const { toMinorUnits, toRupees } = require("./money");
+const { readMinor, toMinorUnits, toRupees } = require("./money");
 
-// Convert each row from rupees because stored minor units can be stale.
-function expenseTotalStages(groupBy, { count = false } = {}) {
-  const paise = {
+// Convert legacy rows once and keep paise-only rows in integer units.
+function moneyMinorExpression(field) {
+  const value = "$" + field;
+  const converted = {
     $trunc: {
       $add: [
-        { $multiply: [{ $toDecimal: { $toString: "$expenseAmount" } }, 100] },
-        { $cond: [{ $lt: ["$expenseAmount", 0] }, -0.5, 0.5] },
+        { $multiply: [{ $toDecimal: { $toString: value } }, 100] },
+        { $cond: [{ $lt: [value, 0] }, -0.5, 0.5] },
       ],
     },
   };
+  return { $ifNull: [converted, { $toDecimal: value + "Minor" }] };
+}
+
+function expenseTotalStages(groupBy, options) {
+  return moneyTotalStages("expenseAmount", groupBy, options);
+}
+
+function incomeTotalStages(groupBy, options) {
+  return moneyTotalStages("incomeAmount", groupBy, options);
+}
+
+function moneyTotalStages(field, groupBy, { count = false } = {}) {
+  const paise = moneyMinorExpression(field);
   return [
     { $group: { _id: groupBy, total: { $sum: paise }, ...(count && { count: { $sum: 1 } }) } },
     { $addFields: { total: { $toDouble: { $divide: ["$total", 100] } } } },
@@ -19,12 +33,15 @@ function expenseTotalStages(groupBy, { count = false } = {}) {
 }
 
 function sumByField(records, fieldName) {
-  if (fieldName === "expenseAmount") {
+  if (fieldName === "expenseAmount" || fieldName === "incomeAmount") {
     let totalMinor = 0;
     for (const row of records || []) {
-      const amount = Number(row && row[fieldName]);
-      if (!Number.isFinite(amount)) return NaN;
-      totalMinor += toMinorUnits(amount);
+      if (row === null) continue;
+      const value = row?.[fieldName];
+      const minor = typeof value === "string" && Number.isFinite(Number(value))
+        ? toMinorUnits(Number(value)) : readMinor(row, fieldName);
+      if (minor === null) return NaN;
+      totalMinor += minor;
     }
     return toRupees(totalMinor);
   }
@@ -34,4 +51,4 @@ function sumByField(records, fieldName) {
   );
 }
 
-module.exports = { sumByField, expenseTotalStages };
+module.exports = { sumByField, expenseTotalStages, incomeTotalStages };

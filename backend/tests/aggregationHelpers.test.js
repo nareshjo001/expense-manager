@@ -14,6 +14,8 @@ describe("sumByField", () => {
   it("works for a different field name (incomeAmount), matching insightsCard/Header usage", () => {
     const records = [{ incomeAmount: 1000 }, { incomeAmount: 250 }];
     expect(sumByField(records, "incomeAmount")).toBe(1250);
+    expect(sumByField([{ incomeAmountMinor: 99999 }, { incomeAmount: 0.01 }], "incomeAmount")).toBe(1000);
+    expect(sumByField([{ expenseAmountMinor: 12345 }, { expenseAmount: 76.55 }], "expenseAmount")).toBe(200);
   });
 
   it("returns 0 for an empty array", () => {

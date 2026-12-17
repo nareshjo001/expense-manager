@@ -1,5 +1,5 @@
 const crypto = require('crypto');
-const { roundMoney } = require('../utils/money');
+const { readMinor, toRupees } = require('../utils/money');
 const cron = require('node-cron');
 
 const { RecurringExpenseModel } = require('../models/RecurringExpense');
@@ -126,6 +126,11 @@ async function runRecurringJob() {
 
          const normalizedRecurringCategory = normalizeCategory(recurring.expenseCategory) || UNCATEGORIZED;
 
+         const amountMinor = readMinor(recurring, 'expenseAmount');
+         if (amountMinor === null || amountMinor <= 0) {
+            console.error("Recurring cron: invalid amount before posting.");
+            continue;
+         }
          const occurrenceExpenseDate = new Date();
 
          const reserved = await reserve({
@@ -162,7 +167,8 @@ async function runRecurringJob() {
                id: occurrenceId,
                expenseName: recurring.expenseName,
                expenseCategory: normalizedRecurringCategory,
-               expenseAmount: roundMoney(recurring.expenseAmount),
+               expenseAmount: toRupees(amountMinor),
+               ...(recurring.expenseAmountMinor != null ? { expenseAmountMinor: amountMinor } : {}),
                expenseDate: occurrenceExpenseDate,
                expenseDescription: "Auto logged recurring expense",
                isRecurring: true,

@@ -35,6 +35,18 @@ function toRupees(minorUnits) {
   return minorUnits / MINOR_UNITS_PER_RUPEE;
 }
 
+// Keep existing rupee values authoritative until the migration is verified.
+function readMinor(record, field) {
+  const rupees = record?.[field];
+  const minor = isFiniteNumber(rupees) ? toMinorUnits(rupees) : record?.[field + "Minor"];
+  return Number.isSafeInteger(minor) ? minor : null;
+}
+
+function readRupees(record, field) {
+  const minor = readMinor(record, field);
+  return minor === null ? null : toRupees(minor);
+}
+
 function roundMoney(rupees) {
   return toRupees(toMinorUnits(rupees));
 }
@@ -76,6 +88,8 @@ function parseAmountInput(raw) {
 
 module.exports = {
   MINOR_UNITS_PER_RUPEE,
+  readMinor,
+  readRupees,
   normalizeExpenseAmount,
   toMinorUnits,
   toRupees,

@@ -50,18 +50,18 @@ describe("EXP-002-T04 buildExpenseSearchFilter -- category", () => {
 describe("EXP-002-T04 buildExpenseSearchFilter -- amount range", () => {
   test("minAmount alone produces $gte only", () => {
     const filter = buildExpenseSearchFilter("user-1", { startDate: START, endDate: END, minAmount: 10 });
-    expect(filter.expenseAmount).toEqual({ $gte: 10 });
+    expect(filter.$and[0].$or[0].expenseAmount).toEqual({ $gte: 10 });
   });
 
   test("maxAmount alone produces $lte only", () => {
     const filter = buildExpenseSearchFilter("user-1", { startDate: START, endDate: END, maxAmount: 100 });
-    expect(filter.expenseAmount).toEqual({ $lte: 100 });
+    expect(filter.$and[0].$or[0].expenseAmount).toEqual({ $lte: 100 });
   });
 
-  test("both together combine into one range on the authoritative expenseAmount field", () => {
+  test("both bounds apply to the appropriate representation", () => {
     const filter = buildExpenseSearchFilter("user-1", { startDate: START, endDate: END, minAmount: 10, maxAmount: 100 });
-    expect(filter.expenseAmount).toEqual({ $gte: 10, $lte: 100 });
-    expect(filter.expenseAmountMinor).toBeUndefined();
+    expect(filter.$and[0].$or[0].expenseAmount).toEqual({ $gte: 10, $lte: 100 });
+    expect(filter.$and[0].$or[1]).toEqual({ expenseAmount: null, expenseAmountMinor: { $gte: 1000, $lte: 10000 } });
   });
 });
 
@@ -98,8 +98,13 @@ describe("EXP-002-T04 buildExpenseSearchFilter -- AND-only combination (EXP-002-
       expenseDate: { $gte: START, $lt: new Date(END.getTime() + 1) },
       expenseName: { $regex: "coffee", $options: "i" },
       expenseCategory: "Food",
-      expenseAmount: { $gte: 5, $lte: 50 },
-      $and: [{ $or: expect.arrayContaining([{ recurringDefinitionId: { $ne: null } }]) }],
+      $and: [
+        { $or: [
+          { expenseAmount: { $gte: 5, $lte: 50 } },
+          { expenseAmount: null, expenseAmountMinor: { $gte: 500, $lte: 5000 } },
+        ] },
+        { $or: expect.arrayContaining([{ recurringDefinitionId: { $ne: null } }]) },
+      ],
     });
   });
 });

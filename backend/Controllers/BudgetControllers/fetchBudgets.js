@@ -17,7 +17,7 @@ const sortByMonthKey = (a, b) => {
 const fetchBudgets = async (userId) => {
     const budgets = await BudgetModel.find(
         { userId },
-        { month: 1, budget: 1, spent: 1, _id: 0 }
+        { month: 1, budget: 1, spent: 1, budgetMinor: 1, spentMinor: 1, _id: 0 }
     ).lean();
 
     return budgets.sort(sortByMonthKey);

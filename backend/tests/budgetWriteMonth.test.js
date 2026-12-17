@@ -38,6 +38,7 @@ describe.each([["set", setbudget], ["update", updatebudget]])("%s monthly budget
     jest.setSystemTime(new Date(at));
     expect(await submit({ budgetMonth, utcOffsetMinutes })).toBe(200);
     expect(BudgetModel.findOneAndUpdate.mock.calls[0][0]).toEqual({ userId: "u", month: budgetMonth });
+    expect(BudgetModel.findOneAndUpdate.mock.calls[0][1].$set.budget).toBe(2200);
     const date = recovery.reserve.mock.calls[0][0].budgetDates[0];
     expect(getMonthKey(date)).toBe(budgetMonth);
     expect(recovery.synchronizeAfterMutation.mock.calls[0][0].budgetDates).toEqual([date]);

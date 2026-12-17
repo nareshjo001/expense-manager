@@ -55,7 +55,7 @@ describe("fetchBudgets -- must be a PURE read, never triggering recovery itself"
     expect(findMock).toHaveBeenCalledTimes(1);
     expect(findMock).toHaveBeenCalledWith(
       { userId: "user-1" },
-      { month: 1, budget: 1, spent: 1, _id: 0 }
+      { month: 1, budget: 1, spent: 1, budgetMinor: 1, spentMinor: 1, _id: 0 }
     );
     expect(result).toEqual([{ month: "Aug 2026", budget: 500, spent: 100 }]);
   });

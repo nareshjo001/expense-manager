@@ -35,7 +35,7 @@ test.each(["Asia/Kolkata", "America/New_York", "UTC"])("month edges agree with s
 test("one millisecond separates December history and January across all chart groupings", async () => {
   const api = load("Asia/Kolkata");
   const dec = row("2026-12-31T18:29:59.999Z", 20);
-  const jan = row("2026-12-31T18:30:00.000Z");
+  const jan = { ...row("2026-12-31T18:30:00.000Z"), expenseAmount: undefined, expenseAmountMinor: 7500 };
   const rows = [dec, jan];
   api.fetchExpense.mockImplementation(async (a,b) => rows.filter(r => r.expenseDate >= a && r.expenseDate <= b));
   const res = { status: jest.fn().mockReturnThis(), json: jest.fn() };

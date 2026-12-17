@@ -20,7 +20,8 @@ describe("BudgetBar -- Phase C.2 stale-state indicator", () => {
   });
 
   it("does not render the refreshing note when isStale is false", () => {
-    render(<BudgetBar monthlyBudgets={monthlyBudgets} isStale={false} />);
+    render(<BudgetBar monthlyBudgets={[{ month: CURRENT_MONTH, budgetMinor: 100000, spentMinor: 20000 }]} isStale={false} />);
+    expect(screen.getByText("20%")).toBeInTheDocument();
 
     expect(screen.queryByText(/budget is refreshing/i)).not.toBeInTheDocument();
   });

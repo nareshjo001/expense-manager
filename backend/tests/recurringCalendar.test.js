@@ -34,13 +34,14 @@ test.each([
   ["2028-02-29T18:30:00Z", "2028-04-01"],
 ])("activation at %s seeds the next app month only on insert", async (now, expected) => {
   jest.useFakeTimers().setSystemTime(new Date(now));
-  ExpenseModel.findOne.mockResolvedValue({ ...payment, expenseDate: new Date(now) });
+  ExpenseModel.findOne.mockResolvedValue({ ...payment, expenseAmount: undefined, expenseAmountMinor: 50000, expenseDate: new Date(now) });
   schedules.findOneAndUpdate.mockResolvedValue(payment);
   const res = response();
   await recurring({ userId: id, body: { expenseId: id, isRecurring: true } }, res);
   expect(res.status).toHaveBeenCalledWith(200);
   const update = schedules.findOneAndUpdate.mock.calls[0][1];
   expect(Object.keys(update)).toEqual(["$setOnInsert"]);
+  expect(update.$setOnInsert).toMatchObject({ expenseAmount: 500, expenseAmountMinor: 50000 });
   expect(update.$setOnInsert.nextDueDate).toEqual(new Date(expected + "T00:00:00Z"));
 });
 

@@ -186,9 +186,9 @@ describe("generateExportPayload -- money and date formatting", () => {
     expect(sumByField(expenses, "expenseAmount")).toBe(2.02);
   });
 
-  test("formats money fields as exact 2-decimal-place strings, derived via toMinorUnits/toRupees", async () => {
+  test("formats legacy and paise-only values as exact two-decimal strings", async () => {
     const { service } = loadService({
-      expenses: [expenseDoc({ expenseAmount: 649 }), expenseDoc({ _id: "e2", expenseAmount: 100.5 })],
+      expenses: [expenseDoc({ expenseAmount: 649 }), expenseDoc({ _id: "e2", expenseAmount: undefined, expenseAmountMinor: 10050 })],
     });
 
     const { content } = await service.generateExportPayload({ userId: USER_ID, domain: "expenses", format: "json" });

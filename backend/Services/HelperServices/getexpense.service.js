@@ -1,4 +1,4 @@
-const { toMinorUnits, toRupees } = require('../../utils/money');
+const { readMinor, toRupees } = require('../../utils/money');
 const { calendarParts, resolveMonthRange } = require('../ChartServices/chartRangeResolver');
 const { normalizeCategoryForGrouping } = require('../../utils/categoryNormalization');
 
@@ -36,7 +36,7 @@ const bucketByWeek = (expenses = [], options = {}) => {
             const firstWeekday = new Date(Date.UTC(year, month - 1, 1)).getUTCDay();
             const mondayOffset = (firstWeekday + 6) % 7;
             const week = 1 + Math.floor((day - 1 + mondayOffset) / 7);
-            totals.set(week, (totals.get(week) || 0) + toMinorUnits(Number(exp.expenseAmount || 0)));
+            totals.set(week, (totals.get(week) || 0) + (readMinor(exp, 'expenseAmount') ?? 0));
         }
         return [...totals].sort(([a], [b]) => a - b)
             .map(([week, total]) => ({ week: `Week ${week}`, total: toRupees(total) }));
@@ -54,7 +54,7 @@ const bucketByWeek = (expenses = [], options = {}) => {
         weekStart.setHours(0,0,0,0);
 
         const key = weekStart.toISOString().slice(0,10);
-        weeks[key] = (weeks[key] || 0) + toMinorUnits(Number(exp.expenseAmount || 0));
+        weeks[key] = (weeks[key] || 0) + (readMinor(exp, 'expenseAmount') ?? 0);
     });
 
     const sortedWeeks = Object.entries(weeks)

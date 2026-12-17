@@ -4,7 +4,7 @@ import { useReceiptExpenseSearch } from '../../hooks/queries/useReceiptExpenseSe
 import { expenseCalendarDay } from '../../utils/expenseCalendarDay';
 import { linkReceipt } from '../../api/receiptsApi';
 import { receiptLinkSuccessToast } from '../alertsEffects/toastMessages';
-import { formatMoney, normalizeExpenseAmount, rupeesToMinor } from '../../utils/money';
+import { formatMoney, moneyInput, normalizeExpenseAmount, rupeesToMinor } from '../../utils/money';
 import { HiOutlineExclamationCircle } from 'react-icons/hi2';
 import { HiOutlineArrowUpTray, HiOutlineCalendarDays, HiOutlineDocumentText, HiSparkles } from 'react-icons/hi2';
 import './AddExpense.css';
@@ -241,7 +241,7 @@ const AddExpense = ({ isEdit, setIsEdit, onSuggestRule }) => {
                     programmaticNameRef.current = exp.expenseName || '';
                     setName(exp.expenseName || '');
                     setCategory(exp.expenseCategory ? normalizeCategory(exp.expenseCategory) : '');
-                    setAmount(exp.expenseAmount || '');
+                    setAmount(moneyInput(exp, 'expenseAmount'));
                     const day = expenseCalendarDay(exp.expenseDate);
                     originalDate.current = { id: isEdit.expense_id, day, value: exp.expenseDate };
                     setDate(day);

@@ -1,7 +1,7 @@
 // Bump this version when stored reports need regeneration.
 "use strict";
 
-const CURRENT_REPORT_VERSION = 13;
+const CURRENT_REPORT_VERSION = 14;
 
 const isCurrentReport = (report) => {
   if (!report || typeof report !== "object") return false;

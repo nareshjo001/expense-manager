@@ -193,10 +193,10 @@ describe("safeLogger.js call-site scan across every SIA-touched file", () => {
   });
 });
 
-describe("regression: the pre-existing budget read path is untouched and remains a pure read", () => {
+describe("regression: budget reads remain scoped and free of writes", () => {
   const BUDGET_READ_FILES = ["Controllers/BudgetControllers/fetchBudgets.js", "Controllers/BudgetControllers/getbudgets.js"];
 
-  it("git diff (whitespace/CRLF-normalized) shows ZERO real content changes to either file, when git is available", () => {
+  it("only the DAT-001 budget projection may change in the working tree", () => {
     for (const rel of BUDGET_READ_FILES) {
       let diff;
       try {
@@ -207,7 +207,15 @@ describe("regression: the pre-existing budget read path is untouched and remains
       } catch (_err) {
         return; // git unavailable -- not a failure, just unverifiable here.
       }
-      expect(diff.trim()).toBe("");
+      if (rel.endsWith("/fetchBudgets.js") && diff.trim()) {
+        const changes = diff.split(/\r?\n/).filter(line => /^[+-](?![+-])/.test(line));
+        expect(changes.map(line => line.replace(/\s/g, ""))).toEqual([
+          "-{month:1,budget:1,spent:1,_id:0}",
+          "+{month:1,budget:1,spent:1,budgetMinor:1,spentMinor:1,_id:0}",
+        ]);
+      } else {
+        expect(diff.trim()).toBe("");
+      }
     }
   });
 

@@ -1,3 +1,4 @@
+import { expenseTotalMinor } from "../../utils/money";
 import { detectExpenseAnomaly } from "../knowledge/anomalyDetection";
 import { buildWeeklyBaseline } from "../learning/thresholdAdapter/buildWeeklyBaseline";
 
@@ -24,10 +25,8 @@ export const overallSpend = ({
         )
       : 0.3;
 
-  const totalSpent = expenses.reduce(
-    (sum, exp) => sum + Number(exp.expenseAmount || 0),
-    0
-  );
+  const currentMinor = expenseTotalMinor(expenses);
+  const totalSpent = currentMinor / 100;
 
   if (!previousExpenses.length) {
     return {
@@ -41,12 +40,10 @@ export const overallSpend = ({
     };
   }
 
-  const previousTotalSpent = previousExpenses.reduce(
-    (sum, exp) => sum + Number(exp.expenseAmount || 0),
-    0
-  );
+  const previousMinor = expenseTotalMinor(previousExpenses);
+  const previousTotalSpent = previousMinor / 100;
 
-  const differenceAmount = totalSpent - previousTotalSpent;
+  const differenceAmount = (currentMinor - previousMinor) / 100;
 
   const changeRatio =
     previousTotalSpent > 0

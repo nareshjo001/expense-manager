@@ -108,6 +108,8 @@ test("two workers picking the same snapshot claim once and release only the losi
 
 test("a lost claim response prevents insertion and a later worker recovers the claim", async () => {
   const h = setup();
+  h.row.expenseAmount = undefined;
+  h.row.expenseAmountMinor = 50001;
   h.model.findOneAndUpdate.mockImplementationOnce(async () => {
     h.row.posting = true;
     throw new Error("claim response lost");
@@ -118,6 +120,7 @@ test("a lost claim response prevents insertion and a later worker recovers the c
   expect(h.row.posting).toBe(true);
   await h.tick();
   expect(h.insert).toHaveBeenCalledTimes(1);
+  expect(h.insert.mock.calls[0][0]).toMatchObject({ expenseAmount: 500.01, expenseAmountMinor: 50001 });
   expect(h.row.posting).toBe(false);
 });
 

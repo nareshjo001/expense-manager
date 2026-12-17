@@ -45,8 +45,10 @@ async function removeOne({ db, collection, legacyField, minorField, dryRun }) {
 
   const flush = async () => {
     if (batch.length === 0) return;
-    if (!dryRun) await coll.bulkWrite(batch, { ordered: false });
-    removed += batch.length;
+    const changed = dryRun ? batch.length : (await coll.bulkWrite(batch, { ordered: false })).modifiedCount;
+    if (!Number.isInteger(changed)) throw new Error("Could not confirm removal count");
+    skippedMismatch += batch.length - changed;
+    removed += changed;
     batch = [];
   };
 
@@ -58,14 +60,14 @@ async function removeOne({ db, collection, legacyField, minorField, dryRun }) {
     const expected =
       typeof legacyValue === "number" && Number.isFinite(legacyValue) ? toMinorUnits(legacyValue) : null;
 
-    if (expected === null || expected !== storedMinor) {
+    if (!Number.isSafeInteger(storedMinor) || expected === null || expected !== storedMinor) {
       skippedMismatch += 1;
       continue;
     }
 
     batch.push({
       updateOne: {
-        filter: { _id: doc._id },
+        filter: { _id: doc._id, [legacyField]: legacyValue, [minorField]: storedMinor },
         update: { $unset: { [legacyField]: "" } },
       },
     });
@@ -75,10 +77,10 @@ async function removeOne({ db, collection, legacyField, minorField, dryRun }) {
   }
   await flush();
 
-  // Documents with a legacy value and NO minor value never entered the cursor.
+  // Missing or nonnumeric paise never entered the numeric cursor.
   const missingMinor = await coll.countDocuments({
     [legacyField]: { $exists: true },
-    [minorField]: { $exists: false },
+    [minorField]: { $not: { $type: "number" } },
   });
 
   return { collection, legacyField, removed, skippedMismatch, missingMinor };

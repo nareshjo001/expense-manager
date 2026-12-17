@@ -40,7 +40,7 @@ function makeFakeCollection(initialDocs) {
     bulkWrite: async (ops) => {
       for (const op of ops) {
         const { filter, update } = op.updateOne;
-        const target = docs.find((d) => String(d._id) === String(filter._id));
+        const target = docs.find((d) => matchesQuery(d, filter));
         if (!target) throw new Error(`bulkWrite: no doc matching ${JSON.stringify(filter)}`);
         Object.assign(target, update.$set);
       }

@@ -107,7 +107,7 @@ describe("enrichRowsWithSuggestions", () => {
   test("matches the exported local day and excludes the adjacent UTC date", async () => {
     jest.doMock("../sia/config", () => ({ appTimeZone: "Asia/Kolkata" }));
     const { service } = loadService({
-      expenses: [expenseDoc({ expenseDate: new Date("2026-12-31T18:31:00Z") })],
+      expenses: [expenseDoc({ expenseDate: new Date("2026-12-31T18:31:00Z"), expenseAmount: undefined, expenseAmountMinor: 1250 })],
     });
     const results = await service.enrichRowsWithSuggestions({
       userId: USER_A,

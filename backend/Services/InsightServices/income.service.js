@@ -1,3 +1,4 @@
+const { readMinor, toRupees, toMinorUnits } = require('../../utils/money');
 const { dayLabel } = require('../../utils/appCalendar');
 
 // Estimate how long the remaining balance lasts at the current spending pace.
@@ -17,7 +18,7 @@ const getFinancialRunwayData = (
   }
 
   // Derive the daily burn rate the projection is based on.
-  const currentBalance = totalIncome - totalExpenses;
+  const currentBalance = toRupees(toMinorUnits(totalIncome) - toMinorUnits(totalExpenses));
   const averageDailyExpense = totalExpenses / trackedDays;
 
   // Handle negative or zero balance
@@ -70,7 +71,7 @@ const getSavingsRateData = (
     return null;
   }
 
-  const netBalance = totalIncome - totalExpenses;
+  const netBalance = toRupees(toMinorUnits(totalIncome) - toMinorUnits(totalExpenses));
 
   const savingsRate = Number(
     ((netBalance / totalIncome) * 100).toFixed(1)
@@ -125,7 +126,7 @@ const getIncomeDependencyData = (
 
   const totalIncome = incomeRecords.reduce(
     (sum, income) =>
-      sum + Number(income.incomeAmount || 0),
+      sum + (readMinor(income, 'incomeAmount') ?? 0),
     0
   );
 
@@ -134,14 +135,14 @@ const getIncomeDependencyData = (
   }
 
   // Total each income source, falling back to "Unknown" when unlabelled.
-  const sourceMap = {};
+  const sourceMap = Object.create(null);
 
   incomeRecords.forEach((income) => {
     const source = income.incomeSource?.trim() || "Unknown";
 
     sourceMap[source] =
       (sourceMap[source] ?? 0) +
-      Number(income.incomeAmount || 0);
+      (readMinor(income, 'incomeAmount') ?? 0);
   });
 
   // Rank sources by contribution so the largest drives the dependency risk.
@@ -157,7 +158,7 @@ const getIncomeDependencyData = (
     sortedSources.length > 1
       ? {
           name: sortedSources[1][0],
-          amount: sortedSources[1][1],
+          amount: toRupees(sortedSources[1][1]),
         }
       : null;
 
@@ -193,8 +194,8 @@ const getIncomeDependencyData = (
 
   return {
     topSource,
-    topAmount: Math.round(topAmount),
-    totalIncome: Math.round(totalIncome),
+    topAmount: Math.round(toRupees(topAmount)),
+    totalIncome: Math.round(toRupees(totalIncome)),
     dependencyPercent,
     sourceCount,
     secondSource,

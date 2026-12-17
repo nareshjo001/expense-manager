@@ -1,5 +1,7 @@
 const { calendarParts } = require('../../utils/appCalendar');
 const mongoose = require('mongoose');
+const { readMinor, toRupees } = require('../../utils/money');
+const { dualWriteEnabled } = require('../../utils/moneyMinorSync');
 const { isRecurringOccurrence } = require('../../utils/recurringOccurrence');
 const { RecurringExpenseModel } = require('../../models/RecurringExpense');
 const { ExpenseModel } = require('../../config/Schemas');
@@ -57,6 +59,11 @@ const recurring = async (req, res) => {
 
          const recurringCategory = normalizeCategory(expense.expenseCategory) || expense.expenseCategory;
 
+         const amountMinor = readMinor(expense, 'expenseAmount');
+         if (amountMinor === null || amountMinor <= 0) {
+            return res.status(409).json({ success: false, message: 'Check the expense amount before enabling recurring payments.' });
+         }
+         const keepMinor = dualWriteEnabled() || expense.expenseAmountMinor != null;
          let definition;
          try {
             definition = await RecurringExpenseModel.findOneAndUpdate(
@@ -67,7 +74,8 @@ const recurring = async (req, res) => {
                      expenseId,
                      expenseName: expense.expenseName,
                      expenseCategory: recurringCategory,
-                     expenseAmount: expense.expenseAmount,
+                     expenseAmount: toRupees(amountMinor),
+                     ...(keepMinor ? { expenseAmountMinor: amountMinor } : {}),
                      lastLoggedDate: new Date(expense.expenseDate),
                      nextDueDate
                   }

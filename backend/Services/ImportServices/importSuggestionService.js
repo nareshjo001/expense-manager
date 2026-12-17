@@ -3,6 +3,7 @@
 const { ExpenseModel } = require("../../config/Schemas");
 const MerchantCategoryRule = require("../../models/MerchantCategoryRule");
 const { normalizeMerchantKey } = require("../../utils/merchantNormalization");
+const { readRupees } = require("../../utils/money");
 const { dayLabel } = require("../../utils/appCalendar");
 const { parseCsvDate } = require("../../utils/dateParsing");
 const {
@@ -19,7 +20,7 @@ function isEligibleRow(row) {
   return (
     row != null &&
     row.expenseName != null &&
-    row.expenseAmount != null &&
+    (row.expenseAmount != null || Number.isSafeInteger(row.expenseAmountMinor)) &&
     row.expenseDate != null
   );
 }
@@ -39,7 +40,7 @@ function toCanonicalDateOnlyString(value) {
 function buildSignatureFor(source) {
   return buildDuplicateSignature({
     expenseName: source.expenseName,
-    expenseAmount: source.expenseAmount,
+    expenseAmount: source.expenseAmount ?? readRupees(source, "expenseAmount"),
     expenseDate: toCanonicalDateOnlyString(source.expenseDate),
   });
 }

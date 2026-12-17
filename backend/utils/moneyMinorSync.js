@@ -8,9 +8,9 @@ function dualWriteEnabled() {
 // NOTE (fix, 2026-09-04): these hooks used to be written in the legacy Mongoose callback style -- `function preSaveMoneyMinorSync(next) { ...
 function attachMoneyMinorSync(schema, fieldPairs) {
   schema.pre("save", function preSaveMoneyMinorSync() {
-    if (!dualWriteEnabled()) return;
     for (const { legacyField, minorField } of fieldPairs) {
       const isNew = this.isNew;
+      if (!dualWriteEnabled() && (isNew || this[minorField] == null)) continue;
       const legacyChanged = this.isModified(legacyField);
       if (!isNew && !legacyChanged) {
         continue;
@@ -24,8 +24,7 @@ function attachMoneyMinorSync(schema, fieldPairs) {
 
   const queryHooks = ["findOneAndUpdate", "updateOne", "updateMany"];
   for (const hookName of queryHooks) {
-    schema.pre(hookName, function preUpdateMoneyMinorSync() {
-      if (!dualWriteEnabled()) return;
+    schema.pre(hookName, async function preUpdateMoneyMinorSync() {
       const update = this.getUpdate();
       if (!update || typeof update !== "object") return;
       const setTarget = update.$set && typeof update.$set === "object" ? update.$set : update;
@@ -35,6 +34,15 @@ function attachMoneyMinorSync(schema, fieldPairs) {
         }
         const legacyValue = setTarget[legacyField];
         if (typeof legacyValue === "number" && Number.isFinite(legacyValue)) {
+          if (!dualWriteEnabled() && !Object.hasOwn(setTarget, minorField)) {
+            // Preserve already backfilled pairs during a rollout rollback.
+            if (!this.model) continue;
+            const filter = { $and: [this.getFilter(), { [minorField]: { $exists: true } }] };
+            const exists = this.model.exists(filter);
+            const session = this.getOptions().session;
+            if (session) exists.session(session);
+            if (!(await exists)) continue;
+          }
           setTarget[minorField] = toMinorUnits(legacyValue);
         }
       }
