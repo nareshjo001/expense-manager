@@ -394,11 +394,12 @@ describe("models/Report.js: forecast section schema round-trip (Batch 2)", () =>
     expect(isCurrentReport({ metadata: { version: 9 } })).toBe(false);
   });
 
-  it("version 13 replaces reports with old streaks, ranges or stability buckets", () => {
-    expect(CURRENT_REPORT_VERSION).toBe(13);
+  it("version 14 refreshes reports calculated without paise-only data", () => {
+    expect(CURRENT_REPORT_VERSION).toBe(14);
     expect(isCurrentReport({ metadata: { version: 10 } })).toBe(false);
     expect(isCurrentReport({ metadata: { version: 11 } })).toBe(false);
     expect(isCurrentReport({ metadata: { version: 12 } })).toBe(false);
-    expect(isCurrentReport({ metadata: { version: 13 } })).toBe(true);
+    expect(isCurrentReport({ metadata: { version: 13 } })).toBe(false);
+    expect(isCurrentReport({ metadata: { version: 14 } })).toBe(true);
   });
 });

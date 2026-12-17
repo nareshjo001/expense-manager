@@ -1,4 +1,5 @@
 import { format } from "date-fns";
+import { moneyInput } from "../../utils/money";
 import { useBudgetsQuery } from "./useBudgetsQuery";
 
 // Derives the budget list, loading/error status, and the current month's total from the shared budgets query.
@@ -18,7 +19,7 @@ export const useBudgetSummary = () => {
 
   const currentBudget = monthlyBudgets.find((b) => b.month === currentMonth);
 
-  const totalBudget = currentBudget?.budget || 0;
+  const totalBudget = moneyInput(currentBudget, "budget") || 0;
 
   const staleMonths = budgetsQuery.data?.staleMonths ?? [];
   const recoveryPending = budgetsQuery.data?.recoveryPending === true;

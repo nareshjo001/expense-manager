@@ -1,5 +1,6 @@
 "use strict";
 
+const { toMinorUnits, toRupees } = require("../../utils/money");
 const { dateRangeFilter } = require("../../utils/calendarDateRange");
 const { ExpenseModel } = require("../../config/Schemas");
 const { RecurringExpenseModel } = require("../../models/RecurringExpense");
@@ -25,16 +26,28 @@ function buildExpenseSearchFilter(userId, { startDate, endDate, nameContains, ca
     filter.expenseCategory = normalizeCategoryForGrouping(category);
   }
 
-  if (minAmount !== undefined && minAmount !== null) {
-    filter.expenseAmount = { ...(filter.expenseAmount || {}), $gte: minAmount };
-  }
-  if (maxAmount !== undefined && maxAmount !== null) {
-    filter.expenseAmount = { ...(filter.expenseAmount || {}), $lte: maxAmount };
+  if (minAmount != null || maxAmount != null) {
+    const rupees = {};
+    const paise = {};
+    if (minAmount != null) {
+      rupees.$gte = minAmount;
+      const minor = toMinorUnits(minAmount);
+      paise.$gte = minor + (toRupees(minor) < minAmount ? 1 : 0);
+    }
+    if (maxAmount != null) {
+      rupees.$lte = maxAmount;
+      const minor = toMinorUnits(maxAmount);
+      paise.$lte = minor - (toRupees(minor) > maxAmount ? 1 : 0);
+    }
+    filter.$and = [{ $or: [
+      { expenseAmount: rupees },
+      { expenseAmount: null, expenseAmountMinor: paise },
+    ] }];
   }
 
   if (isRecurring !== undefined && isRecurring !== null) {
     // Keep search alternatives separate from the pagination cursor.
-    filter.$and = [recurringFilter(isRecurring, ownerIds)];
+    filter.$and = [...(filter.$and || []), recurringFilter(isRecurring, ownerIds)];
   }
 
   return filter;

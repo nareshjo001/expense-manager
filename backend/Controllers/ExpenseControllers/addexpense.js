@@ -1,4 +1,4 @@
-const { normalizeExpenseAmount } = require('../../utils/money');
+const { normalizeExpenseAmount, readRupees } = require('../../utils/money');
 const { UserModel, ExpenseModel, MlFeedbackModel } = require('../../config/Schemas');
 const { clearUserExpenseCache } = require('../../utils/expenseCache');
 const { synchronizeAfterMutation, reserve, abandon } = require('../../Services/syncRecoveryService');
@@ -47,7 +47,7 @@ const isSameExpensePayload = (stored, incoming) => {
   const storedCategory = normalizeCategory(stored.expenseCategory);
   const incomingCategory = normalizeCategory(incoming.expenseCategory);
   const categoryMatches = storedCategory !== null && storedCategory === incomingCategory;
-  const amountMatches = normalizeExpenseAmount(stored.expenseAmount) === incoming.expenseAmount;
+  const amountMatches = normalizeExpenseAmount(stored.expenseAmount ?? readRupees(stored, 'expenseAmount')) === incoming.expenseAmount;
 
   const storedDate = new Date(stored.expenseDate);
   const incomingDate = new Date(incoming.expenseDate);

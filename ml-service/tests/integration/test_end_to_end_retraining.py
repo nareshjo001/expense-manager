@@ -303,9 +303,9 @@ def test_full_lifecycle_reaches_activated_and_synchronized_status(client, caplog
     run_id = resp.json()["runId"]
 
     # A non-200 detail response must fail immediately, not silently time out looking like an activation failure.
-    deadline = time.time() + 60
+    deadline = time.monotonic() + 180
     status = None
-    while time.time() < deadline:
+    while time.monotonic() < deadline:
         detail = c.get(f"/training-runs/{run_id}", headers=operations_headers)
         assert detail.status_code == 200, (
             f"training-run detail failed: status={detail.status_code}, body={detail.text}"

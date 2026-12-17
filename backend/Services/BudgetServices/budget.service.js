@@ -1,3 +1,4 @@
+const { Types } = require('mongoose');
 const { startOfDay, startOfMonth } = require('../../utils/appCalendar');
 const { expenseTotalStages } = require('../../utils/aggregationHelpers');
 const { ExpenseModel, BudgetModel } = require('../../config/Schemas');
@@ -22,7 +23,7 @@ const recalculateBudget = async (userId, date, options = {}) => {
     const totalSpent = await ExpenseModel.aggregate([
         {
             $match: {
-                userId,
+                userId: typeof userId === 'string' && Types.ObjectId.isValid(userId) ? new Types.ObjectId(userId) : userId,
                 expenseDate: { $gte: monthStart, $lt: monthEnd }
             }
         },

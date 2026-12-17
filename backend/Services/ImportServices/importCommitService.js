@@ -106,9 +106,9 @@ async function commitImportSession({ userId, sessionId }) {
 
     // Reserve once for the entire nonempty batch.
     const budgetDates = eligibleEntries.map((entry) => entry.expenseDate);
-    const reserved = await reserve({ userId, budgetDates, reserveReport: true });
+    const reserved = await reserve({ userId: session.userId, budgetDates, reserveReport: true });
     const tokens = {
-      userId,
+      userId: session.userId,
       budgetTokens: reserved.budgetReservations.map((r) => r.token),
       reportToken: reserved.reportReservation && reserved.reportReservation.token,
     };

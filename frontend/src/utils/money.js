@@ -26,6 +26,15 @@ export const normalizeExpenseAmount = (raw) => {
   return rupeesToMinor(amount) === minor ? amount : null;
 };
 
+export const moneyInput = (record, field) => {
+  const minor = record?.[field + "Minor"];
+  return record?.[field] ?? (Number.isSafeInteger(minor) ? minor / MINOR_UNITS_PER_RUPEE : "");
+};
+
+export const expenseRupees = (row) => Number.isSafeInteger(row?.expenseAmountMinor)
+  ? row.expenseAmountMinor / MINOR_UNITS_PER_RUPEE
+  : Number(row?.expenseAmount || 0);
+
 export const expenseTotalMinor = (expenses) =>
   expenses.reduce((total, { expenseAmount, expenseAmountMinor }) => {
     const minor = isFiniteNumber(expenseAmountMinor)

@@ -1,6 +1,6 @@
 const { calendarParts, startOfDay, daysInMonth } = require("../utils/appCalendar");
 const { getMonthKey } = require("../utils/monthKeyNormalization");
-const { roundMoney, toMinorUnits, toRupees } = require("../utils/money");
+const { readRupees, readMinor, toRupees } = require("../utils/money");
 const dataProvider = require("./dataProvider");
 const { annotateRecurringState } = require("../Services/RecurringServices/recurringStateService");
 const {
@@ -34,7 +34,14 @@ const createAnalyticsContext = async (userId, { analysisDate } = {}) => {
     const rawPreviousMonth = asArray(previousMonthExpenses);
     const rawCurrentYear = asArray(currentYearExpenses);
     const rawPreviousYear = asArray(previousYearExpenses);
-    const safeBudgetHistory = asArray(budgetHistory);
+    const safeBudgetHistory = asArray(budgetHistory).map(row => {
+        if (!row) return row;
+        return {
+            ...row,
+            budget: readRupees(row, "budget") ?? row.budget,
+            spent: readRupees(row, "spent") ?? row.spent,
+        };
+    });
 
     const mergedForAnnotation = [
         ...rawCurrentMonth,
@@ -47,8 +54,10 @@ const createAnalyticsContext = async (userId, { analysisDate } = {}) => {
     const takeAnnotated = (originalRange) => {
         const slice = annotatedMerged.slice(annotationOffset, annotationOffset + originalRange.length);
         annotationOffset += originalRange.length;
-        return slice.map(row => Number.isFinite(row?.expenseAmount)
-            ? { ...row, expenseAmount: roundMoney(row.expenseAmount) } : row);
+        return slice.map(row => {
+            const amount = readRupees(row, "expenseAmount");
+            return amount === null ? row : { ...row, expenseAmount: amount };
+        });
     };
 
     const safeCurrentMonth = takeAnnotated(rawCurrentMonth);
@@ -64,7 +73,7 @@ const createAnalyticsContext = async (userId, { analysisDate } = {}) => {
     );
 
     const sumExpenses = (safeCurrentMonth) =>
-        toRupees(asArray(safeCurrentMonth).reduce((sum, e) => sum + toMinorUnits(Number(e?.expenseAmount) || 0), 0));
+        toRupees(asArray(safeCurrentMonth).reduce((sum, e) => sum + (readMinor(e, "expenseAmount") ?? 0), 0));
 
     const currentMonthEntry = {
         month: currentMonthKey,

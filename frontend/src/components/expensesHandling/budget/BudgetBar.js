@@ -1,6 +1,6 @@
 import React, { useEffect, useState } from 'react';
 // DAT-001-T06 -- all money renders through the shared formatter.
-import { formatMoney } from "../../../utils/money";
+import { formatMoney, rupeesToMinor } from "../../../utils/money";
 import { format } from 'date-fns';
 import './BudgetBar.css';
 import icons from '../../imports/iconsImport';
@@ -12,12 +12,11 @@ const BudgetBar = ({ monthlyBudgets, isStale = false }) => {
 
   const budget = monthlyBudgets.find(b => b.month === currentMonth);
 
-  const budgetAmount = budget ? parseFloat(budget.budget) : 0;
+  const budgetMinor = budget?.budget == null ? (budget?.budgetMinor ?? 0) : rupeesToMinor(Number(budget.budget));
+  const spentMinor = budget?.spent == null ? (budget?.spentMinor ?? 0) : rupeesToMinor(Number(budget.spent));
 
-  const monthlyTotal = budget ? parseFloat(budget.spent) : 0;
-
-  const percentage = budgetAmount
-    ? Math.round(Math.min((monthlyTotal / budgetAmount) * 100))
+  const percentage = budgetMinor
+    ? Math.round((spentMinor / budgetMinor) * 100)
     : 0;
 
   const [fill, setFill] = useState(0);
@@ -36,8 +35,8 @@ const BudgetBar = ({ monthlyBudgets, isStale = false }) => {
         <div className="tooltip-text">
           { percentage <=100 ? (
             <div>
-            <div><strong>Budget Set:</strong> {formatMoney(budgetAmount)}</div>
-            <div><strong>Spent:</strong> {formatMoney(monthlyTotal)}</div>
+            <div><strong>Budget Set:</strong> {formatMoney(null, budgetMinor)}</div>
+            <div><strong>Spent:</strong> {formatMoney(null, spentMinor)}</div>
             <div>{percentage}% of budget used</div>
             </div> ) : (
           'Uh-oh! Budget busted. Time to slow down!'

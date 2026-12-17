@@ -39,6 +39,7 @@ function fakeDb(docsByCollection, { missingMinorCount = 0 } = {}) {
         },
         async bulkWrite(ops) {
           writes.push(...ops);
+          return { modifiedCount: ops.length };
         },
         async countDocuments() {
           return missingMinorCount;
@@ -62,7 +63,7 @@ describe("removeOne -- which documents lose their legacy value", () => {
 
     expect(result.removed).toBe(1);
     expect(db.writes).toEqual([
-      { updateOne: { filter: { _id: "a" }, update: { $unset: { expenseAmount: "" } } } },
+      { updateOne: { filter: { _id: "a", expenseAmount: 40.3, expenseAmountMinor: 4030 }, update: { $unset: { expenseAmount: "" } } } },
     ]);
   });
 

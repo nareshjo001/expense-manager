@@ -4,7 +4,7 @@ import "../expensesHandling/AddExpense.css";
 import "./RecurringManagement.css";
 
 import QueryState from "../common/QueryState";
-import { formatMoney } from "../../utils/money";
+import { formatMoney, moneyInput } from "../../utils/money";
 import { useRecurringDefinitionsQuery } from "../../hooks/queries/useRecurringDefinitionsQuery";
 import { usePauseRecurringMutation } from "../../hooks/mutations/usePauseRecurringMutation";
 import { useResumeRecurringMutation } from "../../hooks/mutations/useResumeRecurringMutation";
@@ -177,7 +177,7 @@ function EditForm({ definition, onCancel, onSave, isSaving }) {
   const [expenseName, setExpenseName] = useState(definition.expenseName || "");
   const [expenseCategory, setExpenseCategory] = useState(definition.expenseCategory || "");
   const [expenseAmount, setExpenseAmount] = useState(
-    definition.expenseAmount != null ? String(definition.expenseAmount) : ""
+    String(moneyInput(definition, "expenseAmount"))
   );
   const scheduledDay = definition.nextDueDate?.slice(0, 10) || "";
   const [draftDueDate, setDraftDueDate] = useState(null);

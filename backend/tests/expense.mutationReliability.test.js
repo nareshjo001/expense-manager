@@ -383,7 +383,7 @@ describe("POST /expense/add-expense -- idempotency", () => {
       _id: "existing-doc",
       expenseName: "Coffee",
       expenseCategory: "Food",
-      expenseAmount: 5.5,
+      expenseAmountMinor: 550,
       expenseDate: "2026-01-15T00:00:00.000Z",
       isRecurring: false,
     };

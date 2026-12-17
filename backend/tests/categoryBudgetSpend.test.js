@@ -34,10 +34,10 @@ describe("aggregateSpentByCategory -- pipeline", () => {
 
     expect(pipeline[1]).toEqual({
       $group: { _id: "$expenseCategory", total: { $sum: {
-        $trunc: { $add: [
+        $ifNull: [{ $trunc: { $add: [
           { $multiply: [{ $toDecimal: { $toString: "$expenseAmount" } }, 100] },
           { $cond: [{ $lt: ["$expenseAmount", 0] }, -0.5, 0.5] },
-        ] },
+        ] } }, { $toDecimal: "$expenseAmountMinor" }],
       } } },
     });
     expect(pipeline[2]).toEqual({

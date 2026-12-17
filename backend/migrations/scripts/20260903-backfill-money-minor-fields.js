@@ -29,7 +29,10 @@ async function backfillOne({ db, collection, legacyField, minorField, logger, dr
     if (batch.length === 0) return;
     if (!dryRun) {
       // eslint-disable-next-line no-await-in-loop
-      await coll.bulkWrite(batch, { ordered: false });
+      const result = await coll.bulkWrite(batch, { ordered: false });
+      if (result.modifiedCount !== batch.length) {
+        throw new Error(`Concurrent change in ${collection}.${legacyField}. Recheck and retry backfill.`);
+      }
     }
     updatedCount += batch.length;
     batch = [];
@@ -57,7 +60,7 @@ async function backfillOne({ db, collection, legacyField, minorField, logger, dr
     } else {
       batch.push({
         updateOne: {
-          filter: { _id: doc._id },
+          filter: { _id: doc._id, [legacyField]: legacyValue, [minorField]: { $exists: false } },
           update: { $set: { [minorField]: minorValue } },
         },
       });

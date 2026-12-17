@@ -238,9 +238,10 @@ describe("commitImportSession", () => {
   test("the final save uses the stored owner type even when the request supplies text", async () => {
     const owner = { toString: () => USER_ID };
     const session = makeSession({ userId: owner, rows: [makeRow({ rowIndex: 0 })] });
-    const { service } = loadService({ sessions: [session] });
+    const { service, mocks } = loadService({ sessions: [session] });
 
     await expect(service.commitImportSession(request)).resolves.toMatchObject({ committedCount: 1 });
+    expect(mocks.synchronizeAfterMutation.mock.calls[0][0].userId).toBe(owner);
     expect(session.save.mock.contexts[0].$where.userId).toBe(owner);
   });
 

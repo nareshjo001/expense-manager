@@ -1,5 +1,6 @@
 const { UserModel, IncomeModel, ExpenseModel } = require('../../config/Schemas');
 const { resolvePeriod } = require('../../Services/InsightServices/periodResolver');
+const { readMinor, toMinorUnits, toRupees } = require('../../utils/money');
 const { sumByField } = require('../../utils/aggregationHelpers');
 
 const getInsightsHeader = async (req, res) => {
@@ -46,12 +47,11 @@ const getInsightsHeader = async (req, res) => {
     const totalIncome = sumByField(incomeRecords, 'incomeAmount');
     const totalExpenses = sumByField(expenseRecords, 'expenseAmount');
     const topSource = incomeRecords.reduce((top, record) => {
-      if (!top || record.incomeAmount > top.incomeAmount) {
-        return record;
-      }
+      return !top || readMinor(record, 'incomeAmount') > readMinor(top, 'incomeAmount')
+        ? record : top;
     }, null);
     const totalIncomes = incomeRecords.length;
-    const balance = totalIncome - totalExpenses;
+    const balance = toRupees(toMinorUnits(totalIncome) - toMinorUnits(totalExpenses));
 
     // Build the header summary response.
     const data = {

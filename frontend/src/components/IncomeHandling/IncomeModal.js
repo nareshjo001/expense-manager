@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 // DAT-001-T06 -- money renders through the shared formatter.
-import { formatMoney } from "../../utils/money";
+import { formatMoney, moneyInput } from "../../utils/money";
 import "./IncomeModel.css";
 import { useModalA11y } from "../hooks/useModalA11y";
 import { FaTimes, FaEdit, FaTrash } from "react-icons/fa";
@@ -75,7 +75,7 @@ export default function IncomeModal({ isOpen, onClose, period }) {
     setIsEdit(true);
     setEditIncomeId(income._id);
     // Seeds the controlled input so saving without typing submits the unchanged value, not "".
-    setUpdatedAmount(income.incomeAmount ?? "");
+    setUpdatedAmount(moneyInput(income, "incomeAmount"));
   }
 
   const handleSaveChanges = () => {

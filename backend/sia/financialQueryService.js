@@ -3,8 +3,8 @@
 
 const mongoose = require("mongoose");
 const { ExpenseModel, IncomeModel, BudgetModel } = require("../config/Schemas");
-const { expenseTotalStages } = require("../utils/aggregationHelpers");
-const { roundMoney } = require("../utils/money");
+const { expenseTotalStages, incomeTotalStages } = require("../utils/aggregationHelpers");
+const { roundMoney, readMinor, toRupees, toMinorUnits } = require("../utils/money");
 const { buildMonthKeyFromParts } = require("../utils/monthKeyNormalization");
 
 const MAX_CATEGORY_RESULTS = 20;
@@ -143,7 +143,7 @@ async function getIncomeTotal(userId, period) {
 
   const rows = await IncomeModel.aggregate([
     { $match: { userId: guard.objectId, incomeDate: { $gte: period.start, $lt: period.end } } },
-    { $group: { _id: null, total: { $sum: "$incomeAmount" }, count: { $sum: 1 } } },
+    ...incomeTotalStages(null, { count: true }),
   ]);
 
   const row = rows[0];
@@ -170,7 +170,7 @@ async function getNetCashFlow(userId, period) {
 
   return {
     hasData: true,
-    value: roundMoney((incomeResult.value - expenseResult.value)),
+    value: toRupees(toMinorUnits(incomeResult.value) - toMinorUnits(expenseResult.value)),
     incomeTotal: incomeResult.value,
     expenseTotal: expenseResult.value,
   };
@@ -194,9 +194,11 @@ async function getBudgetSnapshot(userId, { year, month }) {
     return { hasData: false, reasonCode: "NO_BUDGET_CONFIGURED", monthKey };
   }
 
-  const budget = Number(doc.budget) || 0;
-  const spent = Number(doc.spent) || 0;
-  const remaining = roundMoney((budget - spent));
+  const budgetMinor = readMinor(doc, "budget") ?? 0;
+  const spentMinor = readMinor(doc, "spent") ?? 0;
+  const budget = toRupees(budgetMinor);
+  const spent = toRupees(spentMinor);
+  const remaining = toRupees(budgetMinor - spentMinor);
   const utilization = budget > 0 ? Math.round((spent / budget) * 10000) / 100 : null;
 
   return {
@@ -259,7 +261,7 @@ async function getIncomeBreakdown(userId, period, { maxSources = MAX_CATEGORY_RE
 
   const rows = await IncomeModel.aggregate([
     { $match: { userId: guard.objectId, incomeDate: { $gte: period.start, $lt: period.end } } },
-    { $group: { _id: "$incomeSource", total: { $sum: "$incomeAmount" }, count: { $sum: 1 } } },
+    ...incomeTotalStages("$incomeSource", { count: true }),
     { $sort: { total: -1 } },
     { $limit: boundedMax },
   ]);

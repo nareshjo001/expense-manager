@@ -4,7 +4,7 @@ const { groupByCategoryHelper, bucketByWeek } = require('../HelperServices/getex
 const { BudgetModel, ExpenseModel } = require('../../config/Schemas');
 const { calendarParts, resolveYearRange, resolveMonthRange, resolveMultiYearRange } = require('./chartRangeResolver');
 const syncRecoveryService = require('../syncRecoveryService');
-const { toMinorUnits, toRupees } = require('../../utils/money');
+const { readMinor, readRupees, toMinorUnits, toRupees } = require('../../utils/money');
 const { sumByField } = require('../../utils/aggregationHelpers');
 
 // Group expenses by year
@@ -32,7 +32,7 @@ const monthlyTotals = (expenses = []) => {
 
     expenses.forEach((expense) => {
         const monthIndex = calendarParts(expense.expenseDate).month - 1;
-        monthlyTotals[monthIndex] += toMinorUnits(Number(expense.expenseAmount));
+        monthlyTotals[monthIndex] += readMinor(expense, 'expenseAmount') ?? toMinorUnits(Number(expense.expenseAmount));
     });
 
     const result = monthNames.map((month, index) => ({
@@ -86,8 +86,8 @@ const getBudgetComparison = async ({ userId, mode, year, monthKey }) => {
 
         return budgets.map(b => ({
             month: b.month,
-            budget: b.budget || 0,
-            spent: b.spent || 0,
+            budget: readRupees(b, 'budget') ?? 0,
+            spent: readRupees(b, 'spent') ?? 0,
         }));
     }
 
@@ -98,11 +98,12 @@ const getBudgetComparison = async ({ userId, mode, year, monthKey }) => {
         return null;
     }
 
-    const remaining = Math.max(0, budgetDoc.budget - budgetDoc.spent);
+    const budget = readMinor(budgetDoc, 'budget') ?? 0;
+    const spent = readMinor(budgetDoc, 'spent') ?? 0;
 
     return {
-        remaining: Number(remaining) || 0,
-        spent: Number(budgetDoc.spent) || 0,
+        remaining: toRupees(Math.max(0, budget - spent)),
+        spent: toRupees(spent),
     };
 };
 
@@ -145,7 +146,7 @@ const getMultiYearLineChart = async (userId, years) => {
         const monthIndex = month - 1;
 
         if (years.includes(year)) {
-            grid[monthIndex][year] += toMinorUnits(Number(expense.expenseAmount));
+            grid[monthIndex][year] += readMinor(expense, 'expenseAmount') ?? toMinorUnits(Number(expense.expenseAmount));
         }
     });
 

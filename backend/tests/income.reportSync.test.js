@@ -85,7 +85,7 @@ describe("Income edit amounts through validation and the Mongoose update hook", 
   it.each([
     ["125.25", "true", 12525],
     [125.25, "true", 12525],
-    ["125.25", "false", 10000],
+    ["125.25", "false", 12525],
   ])("edits %j with dual writing set to %s", async (newAmount, enabled, expectedMinor) => {
     process.env[flag] = enabled;
     const { editIncome, synchronizeAfterMutationMock } = loadEditIncome({ useIncomeSchema: true });
@@ -93,7 +93,7 @@ describe("Income edit amounts through validation and the Mongoose update hook", 
     const { editIncomeValidation } = require("../Middlewares/AuthValidation");
     const stored = { _id: INCOME_ID, userId: USER_ID, incomeAmount: 100, incomeAmountMinor: 10000 };
 
-    // Intercept writes only so list reads exercise the real code.
+    jest.spyOn(IncomeModel, "exists").mockResolvedValue({ _id: stored._id });
     const write = jest.spyOn(IncomeModel.collection, "findOneAndUpdate")
       .mockImplementation(async (filter, update) => {
         if (String(filter._id) !== stored._id || String(filter.userId) !== stored.userId) return null;

@@ -42,7 +42,7 @@ const updatebudget = async (req, res) => {
 
         await BudgetModel.findOneAndUpdate(
           { userId: user._id, month: currentMonthYear },
-          { budget: budgetAmount },
+          { $set: { budget: budgetAmount } },
           { new: true, upsert: true, runValidators: true }
         );
 

@@ -23,11 +23,12 @@ const RecurringExpenseSchema = new Schema({
     },
     expenseAmount: {
         type: Number,
-        required: true
+        required: function () { return !Number.isSafeInteger(this.expenseAmountMinor); }
     },
     expenseAmountMinor: {
         type: Number,
-        required: false,
+        min: 1,
+        validate: Number.isSafeInteger,
     },
     lastLoggedDate: {
         type: Date,

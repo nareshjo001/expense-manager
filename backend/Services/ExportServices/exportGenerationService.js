@@ -2,7 +2,6 @@
 
 const { ExpenseModel, IncomeModel, BudgetModel } = require("../../config/Schemas");
 const { dateRangeFilter, calendarFormatter } = require("../../utils/calendarDateRange");
-const { toRupees } = require("../../utils/money");
 const { toMinorOrNull } = require("../../utils/moneyView");
 const {
   EXPORT_DOMAINS,
@@ -28,10 +27,11 @@ function makeError(message, code) {
   return err;
 }
 
-function formatMoneyField(rupees) {
-  const minor = toMinorOrNull(rupees);
-  if (minor === null) return "0.00";
-  return toRupees(minor).toFixed(2);
+function formatMoneyField(rupees, storedMinor) {
+  const minor = toMinorOrNull(rupees) ?? storedMinor;
+  if (!Number.isSafeInteger(minor)) return "0.00";
+  const digits = String(Math.abs(minor)).padStart(3, "0");
+  return (minor < 0 ? "-" : "") + digits.slice(0, -2) + "." + digits.slice(-2);
 }
 
 function formatDateField(value, formatter) {
@@ -51,7 +51,7 @@ function formatExpenseRow(doc, formatter) {
     date: formatDateField(doc.expenseDate, formatter),
     name: doc.expenseName,
     category: doc.expenseCategory,
-    amount: formatMoneyField(doc.expenseAmount),
+    amount: formatMoneyField(doc.expenseAmount, doc.expenseAmountMinor),
     description: doc.expenseDescription || "",
   };
 }
@@ -60,7 +60,7 @@ function formatIncomeRow(doc, formatter) {
   return {
     date: formatDateField(doc.incomeDate, formatter),
     source: doc.incomeSource,
-    amount: formatMoneyField(doc.incomeAmount),
+    amount: formatMoneyField(doc.incomeAmount, doc.incomeAmountMinor),
   };
 }
 
@@ -68,8 +68,8 @@ function formatIncomeRow(doc, formatter) {
 function formatBudgetRow(doc) {
   return {
     month: doc.month,
-    budget: formatMoneyField(doc.budget),
-    spent: formatMoneyField(doc.spent),
+    budget: formatMoneyField(doc.budget, doc.budgetMinor),
+    spent: formatMoneyField(doc.spent, doc.spentMinor),
   };
 }
 

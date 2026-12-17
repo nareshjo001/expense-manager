@@ -1,7 +1,7 @@
 "use strict";
 
 // The API half of the minor-units switch.
-const { toMinorUnits } = require("./money");
+const { toMinorUnits, readMinor, toRupees } = require("./money");
 
 // Returns the integer-paise equivalent of a rupee value, or null when the value is absent or not finite.
 function toMinorOrNull(rupees) {
@@ -19,7 +19,9 @@ function withMinorFields(source, fieldNames) {
 
   const out = { ...source };
   for (const field of fieldNames) {
-    out[`${field}Minor`] = toMinorOrNull(source[field]);
+    const minor = readMinor(source, field);
+    out[`${field}Minor`] = minor;
+    if (source[field] == null && minor !== null) out[field] = toRupees(minor);
   }
   return out;
 }

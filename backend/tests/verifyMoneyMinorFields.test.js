@@ -79,7 +79,11 @@ describe("verifyCollectionField", () => {
     const db = makeFakeDb({
       expenses: [
         { _id: "e1", expenseAmount: 100, expenseAmountMinor: 10000 },
-        { _id: "e2", expenseAmount: 200 }, // no shadow field yet
+        { _id: "e2", expenseAmount: 200 },
+        { _id: "e3", expenseAmount: 200, expenseAmountMinor: null },
+        { _id: "e4", expenseAmount: 200, expenseAmountMinor: "20000" },
+        { _id: "e5", expenseAmount: 200, expenseAmountMinor: 20000.5 },
+        { _id: "e6", expenseAmountMinor: 20000 },
       ],
     });
 
@@ -92,7 +96,7 @@ describe("verifyCollectionField", () => {
 
     expect(result.checked).toBe(1);
     expect(result.mismatches).toBe(0);
-    expect(result.missingMinor).toBe(1);
+    expect(result.missingMinor).toBe(4);
   });
 
   test("caps the mismatch sample list without under-counting the real total", async () => {
