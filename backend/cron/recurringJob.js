@@ -1,5 +1,5 @@
-const crypto = require('crypto');
-const { readMinor, toRupees } = require('../utils/money');
+const { buildOccurrence } = require('../Services/RecurringServices/occurrence');
+const { readMinor } = require('../utils/money');
 const cron = require('node-cron');
 
 const { RecurringExpenseModel } = require('../models/RecurringExpense');
@@ -8,7 +8,6 @@ const Notification = require("../models/Notification");
 
 const { sendPush } = require('../Services/push.service');
 const { clearUserExpenseCache } = require('../utils/expenseCache');
-const { normalizeCategory, UNCATEGORIZED } = require('../utils/categoryNormalization');
 const { reserve, abandon, synchronizeAfterMutation } = require('../Services/syncRecoveryService');
 const { runWithLease } = require('../utils/jobLease');
 const { calendarDateInZone, resolveTimeZone } = require('../Services/RecurringServices/upcomingProjection');
@@ -119,19 +118,13 @@ async function runRecurringJob() {
             continue;
          }
 
-         const occurrenceId = crypto
-            .createHash("sha256")
-            .update(`${recurring._id}:${originalNextDue.toISOString()}`)
-            .digest("hex");
-
-         const normalizedRecurringCategory = normalizeCategory(recurring.expenseCategory) || UNCATEGORIZED;
-
          const amountMinor = readMinor(recurring, 'expenseAmount');
          if (amountMinor === null || amountMinor <= 0) {
             console.error("Recurring cron: invalid amount before posting.");
             continue;
          }
          const occurrenceExpenseDate = new Date();
+         const occurrence = buildOccurrence(recurring, amountMinor, occurrenceExpenseDate);
 
          const reserved = await reserve({
             userId: recurring.userId,
@@ -162,22 +155,11 @@ async function runRecurringJob() {
          let expense = null;
          let wasNewInsert = false;
          try {
-            expense = await ExpenseModel.create({
-               userId: recurring.userId,
-               id: occurrenceId,
-               expenseName: recurring.expenseName,
-               expenseCategory: normalizedRecurringCategory,
-               expenseAmount: toRupees(amountMinor),
-               ...(recurring.expenseAmountMinor != null ? { expenseAmountMinor: amountMinor } : {}),
-               expenseDate: occurrenceExpenseDate,
-               expenseDescription: "Auto logged recurring expense",
-               isRecurring: true,
-               recurringDefinitionId: recurring._id
-            });
+            expense = await ExpenseModel.create(occurrence);
             wasNewInsert = true;
          } catch (createErr) {
             if (createErr && createErr.code === 11000) {
-               expense = await ExpenseModel.findOne({ userId: recurring.userId, id: occurrenceId }).lean();
+               expense = await ExpenseModel.findOne({ userId: recurring.userId, id: occurrence.id }).lean();
                if (!expense) {
                   console.error("Recurring cron: duplicate occurrence could not be confirmed.");
                   continue;

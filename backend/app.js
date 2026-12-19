@@ -38,6 +38,10 @@ app.use(requestMetricsMiddleware);
 // Apply security headers before cross-origin and request parsing middleware.
 app.use(helmet(createHelmetOptions()));
 app.use(cors(createCorsOptions()));
+if (process.env.ATLAS_RECURRING_ENABLED === "true") {
+  const { path, trigger } = require("./Routes/atlasRecurring");
+  app.post(path, trigger);
+}
 app.use(express.json());
 
 
