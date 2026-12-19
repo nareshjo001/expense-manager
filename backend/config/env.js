@@ -108,6 +108,13 @@ function validateEnv(env = process.env, { isProduction = env.NODE_ENV === "produ
     });
   }
 
+  if (env.RECURRING_CRON_ENABLED !== undefined && !["true", "false"].includes(env.RECURRING_CRON_ENABLED)) {
+    problems.push({
+      name: "RECURRING_CRON_ENABLED",
+      why: 'must be "true" or "false" when set. Omit to keep the existing schedule.',
+    });
+  }
+
   if (problems.length) throw new ConfigValidationError(problems);
 
   const disabled = OPTIONAL_CAPABILITIES.filter((c) => !isNonEmpty(env[c.name]));

@@ -50,8 +50,10 @@ try {
 }
 
 // Only the process that OWNS the scheduled jobs loads them.
-if (runsScheduledJobs()) {
-  require("./cron/recurringJob");
+const schedulesJobs = runsScheduledJobs();
+const schedulesRecurringJob = schedulesJobs && process.env.RECURRING_CRON_ENABLED !== "false";
+if (schedulesJobs) {
+  if (schedulesRecurringJob) require("./cron/recurringJob");
   require("./cron/retryPush");
   require("./cron/feedbackCollector");
   // PRV-001-T04 -- account-deletion purge cron (see cron/accountDeletionJob.js).
@@ -98,7 +100,8 @@ const startServer = async () => {
         event: "server_started",
         port: PORT,
         role: processRole || resolveProcessRole(),
-        schedulesJobs: runsScheduledJobs(),
+        schedulesJobs,
+        schedulesRecurringJob,
         redis: redis.connected ? "connected" : "degraded",
       });
     });

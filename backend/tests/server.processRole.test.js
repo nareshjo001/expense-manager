@@ -1,26 +1,4 @@
-// OPS-004-T05 -- only the process that owns the scheduled jobs loads them.
-//
-// server.js require()s nine cron modules under runsScheduledJobs(): the
-// original three, accountDeletionJob (PRV-001-T04), staleDeviceCleanup
-// (NOT-003-T06), exportGeneration/exportCleanup (DAT-004-T03/T06), and
-// receiptRetention (OCR-004-T07), and importSessionRetention (IMP-001). Each
-// calls cron.schedule() at require
-// time. Requiring them unconditionally meant every web instance scheduled
-// every job, so scaling the web tier to three instances scheduled three
-// copies of each. REC-001's Redis leases keep that from double-EXECUTING --
-// but a lease is a safety net for a race that should not be happening, and
-// during a Redis outage the net is the thing that is missing.
-//
-// All nine cron files are mocked below (not just the original three) so
-// this suite never pulls in a real module's dependency chain (Mongoose
-// models, jobLease's Redis client, node-cron's real scheduler holding the
-// event loop open past the test run) -- each real cron module has its own
-// direct suite, and mocking every one here keeps this file testing ONLY
-// server.js's require-gating wiring.
-//
-// These tests assert the wiring in server.js, not just the helper it calls,
-// because the helper being right while server.js ignores it is exactly the
-// bug that would ship silently.
+// Verify which jobs server startup registers without running cron callbacks.
 "use strict";
 
 const MIN_SECRET_LENGTH = 32;
@@ -39,7 +17,7 @@ afterEach(() => {
 
 // Loads server.js with everything external stubbed, and reports which cron
 // modules it pulled in.
-async function loadServer({ processRole } = {}) {
+async function loadServer({ processRole, recurringCron } = {}) {
   jest.resetModules();
 
   const env = {
@@ -52,6 +30,8 @@ async function loadServer({ processRole } = {}) {
   if (processRole === undefined) delete env.PROCESS_ROLE;
   else env.PROCESS_ROLE = processRole;
 
+  if (recurringCron === undefined) delete env.RECURRING_CRON_ENABLED;
+  else env.RECURRING_CRON_ENABLED = recurringCron;
   process.env = env;
 
   const scheduled = [];
@@ -83,6 +63,8 @@ async function loadServer({ processRole } = {}) {
   }));
   jest.doMock("dotenv", () => ({ config: () => ({}) }));
 
+  const logEvent = jest.fn();
+  jest.doMock("../utils/logger", () => ({ logEvent }));
   require("../server");
 
   // The cron require()s happen synchronously at module load, but
@@ -93,7 +75,8 @@ async function loadServer({ processRole } = {}) {
     setImmediate(resolve);
   });
 
-  return { scheduled, listen };
+  const started = logEvent.mock.calls.find(([entry]) => entry.event === "server_started")?.[0];
+  return { scheduled, listen, started };
 }
 
 describe("PROCESS_ROLE gates the cron jobs", () => {
@@ -136,6 +119,38 @@ describe("PROCESS_ROLE gates the cron jobs", () => {
       "retryPush",
       "staleDeviceCleanup",
     ]);
+  });
+
+  test.each(["all", "worker", undefined])(
+    "disabling recurring cron leaves all eight other jobs and HTTP for role %s",
+    async (processRole) => {
+      const { scheduled, listen, started } = await loadServer({ processRole, recurringCron: "false" });
+      expect(scheduled.sort()).toEqual([
+        "accountDeletionJob",
+        "exportCleanup",
+        "exportGeneration",
+        "feedbackCollector",
+        "importSessionRetention",
+        "receiptRetention",
+        "retryPush",
+        "staleDeviceCleanup",
+      ]);
+      expect(listen).toHaveBeenCalledTimes(1);
+      expect(started).toMatchObject({ schedulesJobs: true, schedulesRecurringJob: false });
+    }
+  );
+
+  test("enabling recurring cron on all restores exactly one recurring job", async () => {
+    const { scheduled, started } = await loadServer({ processRole: "all", recurringCron: "true" });
+    expect(scheduled).toHaveLength(9);
+    expect(scheduled.filter((job) => job === "recurringJob")).toHaveLength(1);
+    expect(started).toMatchObject({ schedulesJobs: true, schedulesRecurringJob: true });
+  });
+
+  test("the recurring switch never makes a web service schedule jobs", async () => {
+    const { scheduled, started } = await loadServer({ processRole: "web", recurringCron: "true" });
+    expect(scheduled).toEqual([]);
+    expect(started).toMatchObject({ schedulesJobs: false, schedulesRecurringJob: false });
   });
 
   test("a web process still serves HTTP", async () => {
