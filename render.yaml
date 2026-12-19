@@ -182,11 +182,8 @@ services:
       - key: REFRESH_SESSION_DAYS
         value: "30"
       - key: MONEY_MINOR_DUAL_WRITE_ENABLED
-        # DAT-001-T05. Stays false until DAT-001-T06 has soaked in production
-        # and the reconciliation script (backend/scripts/verifyMoneyMinorFields.js)
-        # reports agreement. Turning this on early writes shadow columns that
-        # nothing has verified.
-        value: "false"
+        # Write rupees and paise together during DAT-001 verification.
+        value: "true"
 
   # ---------------------------------------------------------------------
   # Scheduled-job tier. Same code, same image, different role.
