@@ -1,0 +1,34 @@
+name: DAT-001 read-only observation
+
+on:
+  schedule:
+    - cron: "47 21 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: dat001-read-only-observation
+  cancel-in-progress: false
+
+jobs:
+  observe:
+    if: github.ref == 'refs/heads/main' && github.repository == 'nareshjo001/expense-manager'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: "24"
+          package-manager-cache: false
+      - run: npm ci --prefix backend --omit=dev --ignore-scripts --no-audit --no-fund
+      - name: Test observation with synthetic records
+        run: node --test .github/scripts/dat001-observe.test.cjs
+      - name: Check production without reporting financial details
+        env:
+          DAT001_URI: ${{ secrets.PROD_MONGO_CONN }}
+        run: node .github/scripts/dat001-observe.cjs
