@@ -81,7 +81,7 @@ async function markPending({ userId, budgetDates = [], reportPending = false, er
 }
 
 // Await the reservation before the primary write so recovery survives a crash.
-async function reserve({ userId, budgetDates = [], reserveReport = false, reserveUserWide = false } = {}) {
+async function reserve({ userId, budgetDates = [], reserveReport = false, reserveUserWide = false, session } = {}) {
   const monthAnchors = dedupeMonthAnchors(budgetDates);
 
   if (monthAnchors.length === 0 && !reserveReport && !reserveUserWide) {
@@ -112,7 +112,7 @@ async function reserve({ userId, budgetDates = [], reserveReport = false, reserv
   await PendingSync.findOneAndUpdate(
     { user: userId },
     { $push: push },
-    { upsert: true, setDefaultsOnInsert: true }
+    { upsert: true, setDefaultsOnInsert: true, ...(session ? { session } : {}) }
   );
 
   return { budgetReservations, reportReservation, userWideReservation };
@@ -343,7 +343,7 @@ async function repairIfPending(userId, options = {}) {
 
       if (before.reportPending) {
         try {
-          const result = await refreshReport(userId, { fenceRevision: revision });
+          const result = await refreshReport(userId, { fenceRevision: revision, ...(options.skipReportCache && { skipCache: true }) });
           if (result && result.skipped) {
             reportError = reportError || new Error("Superseded by newer pending work");
             if (Number.isFinite(result.currentRevision)) {
@@ -434,7 +434,7 @@ async function repairIfPending(userId, options = {}) {
 
     if (reportReservationStale) {
       try {
-        await refreshReport(userId, { fenceRevision: tier2Revision });
+        await refreshReport(userId, { fenceRevision: tier2Revision, ...(options.skipReportCache && { skipCache: true }) });
       } catch (err) {
         reportRepairFailed = true;
         try {
@@ -517,6 +517,7 @@ async function synchronizeDerivedData({
   budgetTokens = [],
   reportToken = null,
   userWideToken = null,
+  skipReportCache = false,
 } = {}) {
   const revision = await confirm({
     userId,
@@ -551,7 +552,7 @@ async function synchronizeDerivedData({
 
   let reportCleared = false;
   try {
-    const result = await refreshReport(userId, { fenceRevision: revision });
+    const result = await refreshReport(userId, { fenceRevision: revision, ...(skipReportCache && { skipCache: true }) });
     if (result && result.skipped) {
       reportStatus = "pending";
     } else {

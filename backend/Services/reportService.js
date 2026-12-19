@@ -35,7 +35,7 @@ const persistAndCache = async (userId, generatedReport, options = {}) => {
   }).lean();
 
   if (savedReport) {
-    await reportCache.set(userId, savedReport, isFenced ? fenceRevision : null);
+    if (!options.skipCache) await reportCache.set(userId, savedReport, isFenced ? fenceRevision : null);
     return savedReport;
   }
 
@@ -48,10 +48,10 @@ const persistAndCache = async (userId, generatedReport, options = {}) => {
     return skipped;
   }
 
-  return createFirstReport(userId, setFields, fenceRevision, isFenced);
+  return createFirstReport(userId, setFields, fenceRevision, isFenced, options);
 };
 
-async function createFirstReport(userId, setFields, fenceRevision, isFenced) {
+async function createFirstReport(userId, setFields, fenceRevision, isFenced, options) {
   const filter = isFenced
     ? {
         user: userId,
@@ -68,7 +68,7 @@ async function createFirstReport(userId, setFields, fenceRevision, isFenced) {
       { $set: setFields, $unset: { risk: "" } },
       { new: true, upsert: true, runValidators: true, setDefaultsOnInsert: true }
     ).lean();
-    await reportCache.set(userId, created, isFenced ? fenceRevision : null);
+    if (!options.skipCache) await reportCache.set(userId, created, isFenced ? fenceRevision : null);
     return created;
   } catch (err) {
     if (!err || err.code !== 11000) {
@@ -82,7 +82,7 @@ async function createFirstReport(userId, setFields, fenceRevision, isFenced) {
     ).lean();
 
     if (retried) {
-      await reportCache.set(userId, retried, isFenced ? fenceRevision : null);
+      if (!options.skipCache) await reportCache.set(userId, retried, isFenced ? fenceRevision : null);
       return retried;
     }
 
@@ -168,7 +168,7 @@ const refreshReport = async (userId, options = {}) => {
 
   const generatedReport = await generateReport(userId);
 
-  return persistAndCache(userId, generatedReport, { fenceRevision });
+  return persistAndCache(userId, generatedReport, { fenceRevision, skipCache: options.skipCache });
 };
 
 module.exports = {

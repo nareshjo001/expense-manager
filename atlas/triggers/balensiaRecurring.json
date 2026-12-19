@@ -1,0 +1,9 @@
+{
+  "name": "balensiaRecurring",
+  "type": "SCHEDULED",
+  "function_name": "postRecurring",
+  "config": {
+    "schedule": "30 0,1 * * *"
+  },
+  "disabled": true
+}
