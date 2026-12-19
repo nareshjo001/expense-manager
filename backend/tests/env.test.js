@@ -195,6 +195,10 @@ describe("PROCESS_ROLE (OPS-004-T05)", () => {
     expect(problemNames(validEnv({ PROCESS_ROLE: "workers" }))).toContain("PROCESS_ROLE");
   });
 
+  test.each(["", "flase"])("rejects an invalid RECURRING_CRON_ENABLED value %j", (value) => {
+    expect(problemNames(validEnv({ RECURRING_CRON_ENABLED: value }))).toEqual(["RECURRING_CRON_ENABLED"]);
+  });
+
   test("an unset role is not a validation problem", () => {
     expect(() => validateEnv(validEnv())).not.toThrow();
   });
