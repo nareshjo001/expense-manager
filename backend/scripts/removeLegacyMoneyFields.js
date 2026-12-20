@@ -7,24 +7,13 @@ const mongoose = require("mongoose");
 const connectDB = require("../config/db");
 const { logEvent } = require("../utils/logger");
 const { toMinorUnits } = require("../utils/money");
+const { REMOVAL_ID: OPERATION_ID } = require("../utils/moneyStorage");
+const { verifyAll, verifyRemoval, FIELD_MAP } = require("./verifyMoneyMinorFields");
 const {
   assertLegacyMoneyRemovalSafe,
   LegacyMoneyRemovalBlocked,
 } = require("../migrations/legacyMoneyRemovalGate");
 const ledger = require("../migrations/ledger");
-
-// Recorded in the ledger on success, so this shows up alongside the
-// migrations in the same audit trail and cannot be silently run twice.
-const OPERATION_ID = "20260910-remove-legacy-money-fields";
-
-// Identical to the backfill's map (DAT-001-T04) and the reconciliation script's (DAT-001-T05).
-const FIELD_MAP = [
-  { collection: "expenses", legacyField: "expenseAmount", minorField: "expenseAmountMinor" },
-  { collection: "incomes", legacyField: "incomeAmount", minorField: "incomeAmountMinor" },
-  { collection: "budgets", legacyField: "budget", minorField: "budgetMinor" },
-  { collection: "budgets", legacyField: "spent", minorField: "spentMinor" },
-  { collection: "recurringexpenses", legacyField: "expenseAmount", minorField: "expenseAmountMinor" },
-];
 
 const BATCH_SIZE = 500;
 
@@ -92,6 +81,13 @@ async function main() {
   await connectDB();
   const db = mongoose.connection.db;
 
+  if (await ledger.isApplied(OPERATION_ID)) {
+    await verifyRemoval(db);
+    console.log("Removal already recorded. Verified paise-only storage.");
+    await mongoose.disconnect();
+    return 0;
+  }
+
   // Refuses unless every precondition provably holds, listing all failures at once.
   let gate;
   try {
@@ -107,10 +103,9 @@ async function main() {
 
   for (const warning of gate.warnings) console.error(`WARNING: ${warning}`);
 
-  if (!dryRun && (await ledger.isApplied(OPERATION_ID))) {
-    console.log(`${OPERATION_ID} is already recorded as applied. Nothing to do.`);
-    await mongoose.disconnect();
-    return 0;
+  const before = await verifyAll(db);
+  if (before.some(row => row.missingMinor || row.mismatches || row.scanned !== row.checked)) {
+    throw new Error("Amounts changed after reconciliation. Removal blocked.");
   }
 
   const startedAt = Date.now();
@@ -132,7 +127,7 @@ async function main() {
 
   const unsafe = totals.skippedMismatch > 0 || totals.missingMinor > 0;
   if (unsafe) {
-    // Not recorded as applied, so a later run retries rather than believing the job is finished.
+    // Leave the ledger unset. Keep traffic paused for recovery from the verified backup.
     logEvent({
       level: "error",
       scope: "dat-001-t07",
@@ -153,6 +148,7 @@ async function main() {
   if (dryRun) {
     console.log(`\nDry run: would remove ${totals.removed} legacy field value(s). Nothing was written.`);
   } else {
+    await verifyRemoval(db, before);
     await ledger.recordApplied({
       id: OPERATION_ID,
       description: "DAT-001-T07: remove the legacy float money fields, ADR-0003 cutover complete.",

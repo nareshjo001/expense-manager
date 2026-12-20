@@ -52,24 +52,6 @@ try {
 // Only the process that OWNS the scheduled jobs loads them.
 const schedulesJobs = runsScheduledJobs();
 const schedulesRecurringJob = schedulesJobs && process.env.RECURRING_CRON_ENABLED !== "false";
-if (schedulesJobs) {
-  if (schedulesRecurringJob) require("./cron/recurringJob");
-  require("./cron/retryPush");
-  require("./cron/feedbackCollector");
-  // PRV-001-T04 -- account-deletion purge cron (see cron/accountDeletionJob.js).
-  require("./cron/accountDeletionJob");
-  // NOT-003-T06 -- stale device-token sweep (see cron/staleDeviceCleanup.js).
-  require("./cron/staleDeviceCleanup");
-  // DAT-004-T03 -- queued financial-export generation (see cron/exportGeneration.js).
-  require("./cron/exportGeneration");
-  // DAT-004-T06 -- expired financial-export cleanup (see cron/exportCleanup.js).
-  require("./cron/exportCleanup");
-  // OCR-004-T07 -- unlinked receipt retention sweep (see cron/receiptRetention.js).
-  require("./cron/receiptRetention");
-  // IMP-001 -- uncommitted CSV import session retention sweep (see cron/importSessionRetention.js).
-  require("./cron/importSessionRetention");
-}
-
 // Express application (routes, middleware) -- see app.js
 const app = require("./app");
 
@@ -88,7 +70,26 @@ const startServer = async () => {
   try {
 
     // Required. MongoDB is the authoritative store (ADR-0002); without it the process cannot serve a correct request, so a failure here still exit.
-    await connectDB();
+    await connectDB({ checkMoneyStorage: true });
+
+    // Wait for storage verification before registering any writer.
+    if (schedulesJobs) {
+      if (schedulesRecurringJob) require("./cron/recurringJob");
+      require("./cron/retryPush");
+      require("./cron/feedbackCollector");
+      // PRV-001-T04 -- account-deletion purge cron (see cron/accountDeletionJob.js).
+      require("./cron/accountDeletionJob");
+      // NOT-003-T06 -- stale device-token sweep (see cron/staleDeviceCleanup.js).
+      require("./cron/staleDeviceCleanup");
+      // DAT-004-T03 -- queued financial-export generation (see cron/exportGeneration.js).
+      require("./cron/exportGeneration");
+      // DAT-004-T06 -- expired financial-export cleanup (see cron/exportCleanup.js).
+      require("./cron/exportCleanup");
+      // OCR-004-T07 -- unlinked receipt retention sweep (see cron/receiptRetention.js).
+      require("./cron/receiptRetention");
+      // IMP-001 -- uncommitted CSV import session retention sweep (see cron/importSessionRetention.js).
+      require("./cron/importSessionRetention");
+    }
 
     // Disposable. connectRedis() no longer throws; it reports whether it connected and the process continues either way.
     const redis = await connectRedis();

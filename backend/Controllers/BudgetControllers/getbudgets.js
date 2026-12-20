@@ -1,3 +1,4 @@
+const { moneyResponse } = require('../../utils/moneyView');
 const { UserModel, BudgetModel } = require('../../config/Schemas');
 const { MONTH_ORDER } = require('../../Services/ChartServices/chartConstants');
 const syncRecoveryService = require('../../Services/syncRecoveryService');
@@ -45,7 +46,7 @@ const getbudgets = async (req, res) => {
         // Send successful response with budget data
         res.status(200).json({
             message: 'Success',
-            data: budgets,
+            data: budgets.map(b => moneyResponse(b, ['budget', 'spent'])),
             success: true,
             recoveryPending,
             staleMonths,

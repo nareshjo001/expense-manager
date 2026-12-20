@@ -17,6 +17,7 @@ function records() {
       expenseAmount: 5, expenseAmountMinor: 500, status: "active",
       nextDueDate: new Date("2027-02-01T00:00:00Z"), userId: 1
     }],
+    migrationledgers: [],
     users: [{ _id: 1 }]
   };
 }
@@ -39,6 +40,7 @@ async function check(edit = () => {}) {
         },
         findOne(query, opts) {
           assert.equal(session, opts.session);
+          if (name === "migrationledgers") return data[name].find(row => row.migrationId === query.migrationId);
           return data[name].find(row => row._id === query._id);
         }
       };
@@ -58,6 +60,27 @@ test("compares all five fields on one read-only snapshot", async () => {
     assert.equal(await check(data => { data[name][0][field + "Minor"] += 1; }), false);
     assert.equal(await check(data => { delete data[name][0][field + "Minor"]; }), false);
     assert.equal(await check(data => { delete data[name][0][field]; }), false);
+  }
+});
+
+test("requires the removal marker and rejects returning legacy values", async () => {
+  const convert = data => {
+    delete data.expenses[0].expenseAmount;
+    delete data.incomes[0].incomeAmount;
+    delete data.budgets[0].budget;
+    delete data.budgets[0].spent;
+    delete data.recurringexpenses[0].expenseAmount;
+    data.migrationledgers.push({ migrationId: "20260910-remove-legacy-money-fields" });
+  };
+  assert.equal(await check(convert), true);
+  for (const edit of [
+    d => { d.migrationledgers.length = 0; },
+    d => { d.budgets[0].spent = 0; },
+    d => { delete d.expenses[0].expenseAmountMinor; },
+    d => { d.incomes[0].incomeAmountMinor = 10.5; },
+    d => { d.recurringexpenses[0].nextDueDate = due; },
+  ]) {
+    assert.equal(await check(data => { convert(data); edit(data); }), false);
   }
 });
 

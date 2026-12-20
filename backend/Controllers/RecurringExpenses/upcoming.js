@@ -2,7 +2,7 @@
 
 const { RecurringExpenseModel } = require("../../models/RecurringExpense");
 const { projectUpcoming, MAX_PROJECTION_DAYS } = require("../../Services/RecurringServices/upcomingProjection");
-const { toMinorOrNull } = require("../../utils/moneyView");
+const { toMinorOrNull, moneyResponse } = require("../../utils/moneyView");
 
 const DEFAULT_WINDOW_DAYS = 92;
 const MS_PER_DAY = 24 * 60 * 60 * 1000;
@@ -48,11 +48,11 @@ const getUpcoming = async (req, res) => {
 
     const { occurrences, summary, nextEntry } = projectUpcoming(definitions, { from, to, now });
 
-    const withMinor = occurrences.map((o) => ({
+    const withMinor = occurrences.map((o) => moneyResponse({
       ...o,
       expenseAmountMinor:
         o.expenseAmountMinor !== null ? o.expenseAmountMinor : toMinorOrNull(o.expenseAmount),
-    }));
+    }, ["expenseAmount"]));
 
     const totalMinor = withMinor.reduce(
       (sum, o) => (typeof o.expenseAmountMinor === "number" ? sum + o.expenseAmountMinor : sum),

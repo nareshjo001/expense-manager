@@ -1,3 +1,4 @@
+const { moneyResponse } = require('../../utils/moneyView');
 const { UserModel, BudgetModel } = require('../../config/Schemas');
 const { budgetWriteDate } = require('../../Services/BudgetServices/budgetWriteMonth');
 const { getMonthKey } = require('../../Services/BudgetServices/budget.service');
@@ -57,7 +58,7 @@ const updatebudget = async (req, res) => {
         // Read back the recomputed balance before responding.
         const updatedBudget = await BudgetModel.findOne({ userId: user._id, month: currentMonthYear }).lean();
 
-        res.status(200).json({ message: 'Success', data: updatedBudget, success: true, derivedData });
+        res.status(200).json({ message: 'Success', data: moneyResponse(updatedBudget, ['budget', 'spent']), success: true, derivedData });
 
       } catch(err) {
         console.error(err);

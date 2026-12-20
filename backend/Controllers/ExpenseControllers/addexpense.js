@@ -1,3 +1,4 @@
+const { moneyResponse } = require('../../utils/moneyView');
 const { normalizeExpenseAmount, readRupees } = require('../../utils/money');
 const { UserModel, ExpenseModel, MlFeedbackModel } = require('../../config/Schemas');
 const { clearUserExpenseCache } = require('../../utils/expenseCache');
@@ -269,7 +270,7 @@ const addExpense = async (req, res) => {
     res.status(201).json({
       message: 'Expense Created Successfully',
       success: true,
-      data: newExpense,
+      data: moneyResponse(newExpense, ['expenseAmount']),
       derivedData,
       replayed: false,
     });

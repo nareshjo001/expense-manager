@@ -1,3 +1,4 @@
+const { moneyResponse } = require('../../utils/moneyView');
 const { readRupees } = require('../../utils/money');
 const { UserModel, IncomeModel } = require('../../config/Schemas');
 const { synchronizeAfterMutation, reserve, abandon } = require('../../Services/syncRecoveryService');
@@ -51,7 +52,7 @@ const buildReplayResponse = async (userId, existingIncome) => {
   return {
     message: 'Income Created Successfully',
     success: true,
-    data: existingIncome,
+    data: moneyResponse(existingIncome, ['incomeAmount']),
     derivedData,
     replayed: true,
   };
@@ -138,7 +139,7 @@ const addIncome = async (req, res) => {
     res.status(201).json({
       message: 'Income Created Successfully',
       success: true,
-      data: newIncome,
+      data: moneyResponse(newIncome, ['incomeAmount']),
       derivedData,
       replayed: false,
     });

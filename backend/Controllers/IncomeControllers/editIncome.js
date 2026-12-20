@@ -1,3 +1,4 @@
+const { moneyResponse } = require('../../utils/moneyView');
 const mongoose = require('mongoose');
 const { UserModel, IncomeModel } = require('../../config/Schemas');
 const { synchronizeAfterMutation, reserve, abandon } = require('../../Services/syncRecoveryService');
@@ -73,7 +74,7 @@ const editIncome = async (req, res) => {
     res.status(200).json({
       message: 'Income updated successfully',
       success: true,
-      data: income,
+      data: moneyResponse(income, ['incomeAmount']),
       derivedData,
     });
 

@@ -1,6 +1,7 @@
 "use strict";
 
 const crypto = require("node:crypto");
+const { minorOnlyEnabled } = require("../utils/moneyStorage");
 const { runAtlasRecurring } = require("../Services/RecurringServices/atlasRecurring");
 
 const path = "/internal/atlas/recurring";
@@ -8,8 +9,10 @@ const path = "/internal/atlas/recurring";
 function settings(env) {
   const key = env.ATLAS_RECURRING_SECRET;
   const day = env.ATLAS_RECURRING_START_DATE;
+  // Exactly one storage mode must guarantee paise on every new payment.
+  const dual = env.MONEY_MINOR_DUAL_WRITE_ENABLED === "true";
   if (env.ATLAS_RECURRING_ENABLED !== "true" || env.PROCESS_ROLE !== "web" ||
-      env.MONEY_MINOR_DUAL_WRITE_ENABLED !== "true" ||
+      dual === minorOnlyEnabled(env) ||
       !key || !/^[a-f0-9]{64}$/.test(key) || key === env.JWT_SECRET || key === env.REFRESH_TOKEN_SECRET ||
       !/^\d{4}-\d{2}-\d{2}$/.test(day)) return null;
 
