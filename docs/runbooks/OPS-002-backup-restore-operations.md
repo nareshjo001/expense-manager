@@ -4,7 +4,7 @@ Covers OPS-002-T03 (encrypted Mongo backups), T05 (isolated restore
 procedure), and T07 (recurring restore verification + alerts). Builds on
 [ADR-0002](../decisions/ADR-0002-authoritative-vs-disposable-stores.md)
 (what is backed up) and [ADR-0005](../decisions/ADR-0005-backup-rpo-rto.md)
-(the provisional RPO/RTO/retention targets this tooling builds against).
+(the accepted recovery and retention targets).
 
 ## What is backed up
 
@@ -45,7 +45,7 @@ is out of scope -- see ADR-0002 for why.
 | `RESTORE_TARGET_MONGO_CONN` | `mongoRestore.js`, `verifyBackupRestore.js` | The **only** database a restore is ever allowed to write into. Use a fresh, empty scratch database with permission to list all its collections. Give it a unique name even on a separate server. Restrict write access to this scratch database. |
 | `BACKUP_DESTINATION_DIR` | all three scripts | Local filesystem directory backups are read from/written to. Defaults to `backend/scripts/backup/.backups` if unset. **This is local disk only** -- see "What is NOT done here" below. |
 | `BACKUP_DESTINATION_TRANSPORT` | all three scripts | Defaults to `local-fs` (the only implemented transport). Any other value throws immediately rather than silently falling back. |
-| `BACKUP_RETENTION_COUNT` | `mongoBackup.js` | Defaults to 35 (ADR-0005's provisional target). Count-based: the newest N backups are kept, everything older is pruned after each successful run. |
+| `BACKUP_RETENTION_COUNT` | `mongoBackup.js` | Defaults to 35 (the target in ADR-0005). Count-based: the newest N backups are kept, everything older is pruned after each successful run. |
 | `BACKUP_FRESHNESS_MAX_AGE_HOURS` | the migration environment gate (`backend/migrations/environmentGate.js`) | Defaults to 30 (ADR-0005's 24h RPO plus ~6h of scheduling slack). How old the newest manifest is allowed to be before `checkRecentBackupExists()` starts refusing to let non-dry-run migrations run. |
 | `OBS_ALERT_OWNER_EMAIL` | `verifyBackupRestore.js` (indirectly, via `backend/utils/alerts.js`) | If set, a `backup_restore_verification_failed` alert is also emailed here, same as every other OBS-001 alert. Optional -- unset means structured-log-only, which is a valid configuration. |
 
@@ -213,9 +213,7 @@ schedule's frequency.
   variable. Losing it means every existing encrypted backup becomes
   permanently unreadable -- back the key up somewhere independent of the
   backups it protects.
-- ADR-0005's RPO/RTO/retention numbers this tooling builds against are
-  **provisional (Status: PROPOSED)**, not yet owner-approved -- see that
-  ADR's "Approval" section.
+- ADR-0005 sets the accepted targets. Use the [restore drill](OPS-002-T06-restoration-drill.md) to measure recovery time. A successful backup alone cannot prove that a restore meets the target.
 
 ## Design notes worth knowing
 

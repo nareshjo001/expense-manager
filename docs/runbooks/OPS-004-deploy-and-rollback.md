@@ -1,26 +1,36 @@
-# OPS-004-T07 — Deploy, rollback and smoke test
+# Deploy and roll back Balensia
 
-**Target:** Render (backend web + worker, ML service) · MongoDB Atlas · Upstash Redis · Vercel (frontend)
+## Production scheduling
 
-## What this document is for
+Before a deploy, identify the service and the database it uses. The two live backends share a database. Only one scheduler should post recurring expenses. The [Blueprint](../../render.yaml) describes a separate web and worker setup. Its worker instructions apply to that setup only.
 
-`render.yaml` describes the services. This describes the *procedure* — the
-order things must happen in, what to check before you believe a deploy
-worked, and how to get back if it did not.
+| Service | Intended role | Check after deployment |
+| --- | --- | --- |
+| `expense-manager-backend` | Original API, role `all`. Keep `RECURRING_CRON_ENABLED=false` here. | The newest `server_started` line has `schedulesJobs=true` and `schedulesRecurringJob=false`. Eight other jobs remain registered. |
+| `balenisa-backend` | Role `web`. Receives signed requests from the production Atlas scheduled trigger. | Both scheduler flags are false. Check MongoDB readiness and the Redis dependency. |
+| `balenisa-worker` | Suspended in this setup. | Leave it suspended during deploys and recovery. Starting it with defaults would register jobs against the same database. |
 
-It is written to be followed by someone who did not write it, at a bad time.
-Every check below has a stated pass condition, because "looks fine" is how a
-half-deployed environment gets signed off.
+The [frontend rewrites](../../frontend/vercel.json) direct app traffic to the original API. Keep `MONEY_MINOR_DUAL_WRITE_ENABLED=true` on both live services during the money migration. Do not change roles to move a single job.
 
-**A note on scope, stated plainly:** completing OPS-004 does not create a
-running staging environment. It produces the definitions and the procedure
-that make one possible. DAT-003-T07, OBS-001-T07 and TST-001-T07 close only
-after someone has actually run the steps below against a real staging deploy
-and recorded the results.
+### Confirm the scheduled receiver
 
----
+1. Check [liveness, readiness and dependencies](../api-workflows/system/README.md#check-service-health). A successful health response verifies neither the signing key nor delivery.
+2. Only on the web receiver, set `ATLAS_RECURRING_ENABLED=true`, `ATLAS_RECURRING_START_DATE` (first eligible UTC day, no later than the earliest active due date) and `ATLAS_RECURRING_SECRET`. The secret must match the private production Atlas value. Use an independent 64-character lowercase hexadecimal key. Do not reuse session keys, test settings or include values in logs.
+3. In Atlas, `ATLAS_RECURRING_ORIGIN` is the HTTPS origin of the web receiver without a path or trailing slash. The [private function](../../atlas/functions/postRecurring.js) signs an empty POST to [the internal route](../../backend/Routes/atlasRecurring.js). The [trigger template](../../atlas/triggers/balensiaRecurring.json) starts disabled. Enable only the production trigger after the previous scheduler has stopped and no posting is in progress.
+4. The schedule `30 0,1 * * *` runs at 00:30 and 01:30 UTC (06:00 and 07:00 IST). Check Atlas execution logs and the receiver's HTTP status. A 204 before the start date skips processing. After the start date, inspect `atlasRecurringRuns` with the read-only filter `{ "_id": "recurring" }`. Expect `completedDay` for the UTC run date, an expired or released lock and no pending users.
+5. A day with no due entries can finish successfully. On the next due date, verify exactly one expense per due definition, the advanced date, the budget and the notification. The [processor](../../backend/Services/RecurringServices/atlasRecurring.js) records processed definitions and short-circuits a completed day. The second run is a recovery opportunity.
 
-## 0. Before the first deploy — one-time setup
+### If a run fails
+
+Check the trigger, response and run record before acting. A 401 points to signature or timestamp validation. A 409 can indicate a competing lease or repeated request. For 503 inspect receiver settings, active dates before the start boundary, data consistency and pending repairs. A timeout can leave a completed write. Never force a retry by changing dates, deleting records or manually running the production function.
+
+To return to local scheduling, disable Atlas delivery and the web receiver first. Wait for running work to finish. Reconcile the last due occurrence, pending sync and budget totals before restoring the original API's recurring switch. Keep every other recurring scheduler off. See [backup and restore](OPS-002-backup-restore-operations.md) before considering data recovery.
+
+## Blueprint deployment and staging
+
+The remaining steps describe the split web and worker topology for an isolated environment. Verify that staging does not share production data, credentials or push targets before starting its worker. Use the production table above for the current live topology.
+
+### Before the first Blueprint deploy
 
 These are prerequisites, not deploy steps. Doing them under time pressure
 during a deploy is how secrets end up wrong.
@@ -42,7 +52,7 @@ node -e "console.log(require('crypto').randomBytes(32).toString('base64url'))"
 
 ---
 
-## 1. Deploy
+## 1. Deploy to isolated staging
 
 ### 1.1 Pre-flight
 
@@ -102,7 +112,7 @@ you expected and no failures.
 
 ### 1.4 Deploy the services
 
-Deploy `balenisa-backend` first, then `balenisa-worker`.
+For isolated staging only, deploy the web service first and then the worker. Leave the production worker suspended.
 
 That order matters in one direction only: the worker writes (recurring
 expenses, push retries) using the same models as the web tier, so the web
@@ -121,7 +131,7 @@ the old backend — which will look like "the deploy did nothing".
 
 ---
 
-## 2. Smoke test
+## 2. Smoke test the Blueprint services
 
 **Run this first — it does §2.1 through §2.5 for you:**
 
@@ -385,17 +395,4 @@ at once rather than one per restart.
 
 ## Health endpoints
 
-| Endpoint | Question | Depends on | Non-200 when | Point automation at it? |
-|---|---|---|---|---|
-| `/health/live` | Is the process alive? | nothing | never | **Yes** — restart checks |
-| `/health/ready` | Should it get traffic? | MongoDB | Mongo unreachable | **Yes** — load balancer, deploy gate |
-| `/health/deps` | What is the state of everything? | all, reported | never | **No** — it is a report |
-| `/ping` | Are backend *and* ML both up? | ML service | ML unreachable | **No** — see below |
-
-`/ping` returns **503 when the ML service is down**. It predates this work
-and is kept unchanged because the frontend and existing monitoring read that
-status code. But a platform health check pointed at it will restart a
-perfectly healthy backend because an optional service is unavailable — and
-restarting the backend cannot bring the ML service back. That is one
-degraded dependency turned into two outages. Use `/health/live` and
-`/health/ready`.
+Use `/health/ready` for the Render readiness check. `/ping` depends on the ML service and can fail while the API is ready. See the [health probe table](../api-workflows/system/README.md#check-service-health) for response codes and dependency checks.

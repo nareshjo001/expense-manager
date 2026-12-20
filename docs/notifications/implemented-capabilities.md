@@ -1,15 +1,22 @@
 # Notification capabilities
 
-## Implemented
+A saved notification and a delivered push are separate outcomes. The backend checks the user's preferences and registered devices before sending.
 
-- A signed-in user can register a web or native device token for push notifications.
-- The recurring-expense job creates a notification after it creates a recurring expense.
-- Failed push deliveries are retried by the backend retry job.
+## Events
 
-## Not implemented
+| Type | When it can fire |
+| --- | --- |
+| `recurring-expense` | Automatic posting creates a recurring expense. |
+| `recurring-expense-ended` | A schedule reaches the end condition during processing. |
+| `category-budget-alert` | Category spending reaches the 90% warning level or moves into overspending. The service claims a higher alert level before sending to avoid repeated warnings for the same level. |
 
-- Real-time budget-threshold alerts.
-- User-configured thresholds, quiet hours, or notification privacy preferences.
-- Subscription or upcoming-payment reminders.
+The thresholds come from the application. Users can choose which registered types they receive. The [type registry](../../backend/utils/notificationTypes.js) and [category alert service](../../backend/Services/BudgetServices/categoryBudgetAlert.service.js) define these events.
 
-The notification consent prompt must describe only the implemented recurring-expense reminder behavior. Budget-alert copy must not be added until a threshold producer, delivery behavior, user controls, and tests are implemented.
+## Delivery controls
+
+- `GET /api/notification-preferences` merges stored preferences with defaults. `PUT` updates the supplied types or quiet hours. New types default to enabled with a `device` preview.
+- `device` uses the token's preview setting. `generic` hides details and `detailed` allows them. Quiet hours default to disabled with a 22:00–07:00 window. An enabled window suppresses pushes during that interval.
+- A disabled type or quiet hours suppresses a send. The retry job handles failed sends separately. A user can revoke a token with `DELETE /api/device-token`.
+- Consent text should describe registered events and controls. Avoid promising custom spending thresholds or a reminder before a payment is due.
+
+See [API examples](../api-workflows/system/preferences.md), [device registration](../api-workflows/system/devices.md), [delivery jobs](../api-workflows/system/jobs.md) and the [send policy](../../backend/Services/NotificationServices/notificationPreferenceService.js).

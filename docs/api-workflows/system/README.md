@@ -1,49 +1,33 @@
-# System module — API workflow documentation
+[Documentation](../../README.md) / [API guides](../README.md)
 
-This module documents backend-level routes that do not belong to a finance domain:
-the root liveness response, the combined backend/ML/push health check, and push-device
-registration.
+# Health and notifications
 
-The SVG and PNG files are generated outputs. Update the two `build_system_*.py` sources,
-then regenerate; do not edit rendered diagrams manually. Both scripts reuse the shared
-[`../diagram-tokens.json`](../diagram-tokens.json) and
-[`../workflow_diagram.py`](../workflow_diagram.py) unchanged.
+Use the health probes for deployment checks. Push delivery depends on device registration and the [notification policy](../../notifications/implemented-capabilities.md).
 
-## Verified API inventory
+The [Express app](../../../backend/app.js) mounts these probes before the authenticated API routers. Choose the narrowest probe that answers your question.
 
-| API ID | Endpoint | Current implementation | Confirmed caller |
-|---|---|---|---|
-| SYSTEM-01 | `GET /` | Inline route in `backend/app.js`; returns a static text literal | External/manual only |
-| SYSTEM-02 | `GET /ping` | Inline route in `backend/app.js`; checks Firebase Admin availability and probes the ML root | `frontend/src/App.js` keep-alive, plus external tooling |
-| SYSTEM-03 | `POST /api/device-token` | `apiLimiter` → `verifyToken` → `deviceRegistration` | `useWebPush.js` and `useMobilePush.js` |
+## Check service health
 
-## Documents
+| Request | What a healthy result means | What to check on failure |
+| --- | --- | --- |
+| `GET /` | A static welcome message came back. | The text mentions the database but performs no database check. |
+| `GET /health/live` | HTTP 200, `status: "live"`, process `role` and `uptimeSeconds`. | Check the process, port and restart history. |
+| `GET /health/ready` | HTTP 200 and `mongo: "up"`. This is the Render readiness check. | HTTP 503 means the Mongo connection is unavailable. |
+| `GET /health/deps` | Inspect `dependencies.mongo`, `redis`, `ml` and `push` individually. | This route returns 200 even when a dependency is down. ML and push can report `not_configured`. |
+| `GET /ping` | The backend can reach the ML root. The body also reports push availability. | An ML failure can produce 503 while the database is healthy. |
 
-| ID | Overview | Detailed | Narrative |
-|---|---|---|---|
-| SYSTEM-01 | [SVG](root/system-api-01-root-overview.svg) | [SVG](root/system-api-01-root-detailed.svg) | [Markdown](root/system-api-01-root.md) |
-| SYSTEM-02 | [SVG](ping/system-api-02-ping-overview.svg) | [SVG](ping/system-api-02-ping-detailed.svg) | [Markdown](ping/system-api-02-ping.md) |
-| SYSTEM-03 | [SVG](device-token/system-api-03-device-token-overview.svg) | [SVG](device-token/system-api-03-device-token-detailed.svg) | [Markdown](device-token/system-api-03-device-token.md) |
+For example, if readiness passes and push delivery fails, check the push configuration, device registration and notification preferences before restarting anything. See [probe implementation](../../../backend/Routes/health.routes.js).
 
-The cross-route/client mapping is in system-consumption-map.md.
+## Scheduled posting
 
-## Current flow boundaries
+`POST /internal/atlas/recurring` is a signed machine request. A disabled or incorrectly configured receiver returns 503. A health response cannot verify the signing key, schedule or completion of a posting run. Use the [scheduler checks](../../runbooks/OPS-004-deploy-and-rollback.md#production-scheduling) without sending a manual request.
 
-- `GET /` does not check MongoDB. Its “Connected to DB” text is a static response.
-- `GET /ping` reports `push: "up"` only when Firebase Admin initializes locally; it does
-  not send a notification and does not prove that a registered device is reachable.
-- The app calls `/ping` after the splash screen and every ten minutes while mounted. It
-  only shows a toast for a non-OK response; it does not use the returned `push` field.
-- Device-token registration writes `DeviceToken` documents. The internal push sender reads
-  them for recurring-expense notifications and deletes a token only when FCM explicitly
-  reports it invalid or unregistered. There is no TTL or proactive unsubscribe cleanup.
+## Device and preference requests
 
-## Regeneration
+Signed-in clients register or revoke a token with `POST` or `DELETE /api/device-token`. The [notification policy](../../notifications/implemented-capabilities.md) explains when a stored notification may result in a push. Retry and stale-device cleanup run as scheduled jobs.
 
-```bash
-cd docs/api-workflows/system
-python build_system_overviews.py
-python build_system_detailed.py
-```
-
-Rasterise the regenerated SVG files into the matching PNG files at 2× before review.
+| Guide | Tasks |
+| --- | --- |
+| [Register and revoke devices](devices.md) | [Register a device](devices.md#register-a-device) · [Revoke a device](devices.md#revoke-a-device) |
+| [Read and change preferences](preferences.md) | [Read preferences](preferences.md#read-preferences) · [Save preferences](preferences.md#save-preferences) |
+| [Retry delivery and clean up tokens](jobs.md) | [Retry failed deliveries](jobs.md#retry-failed-deliveries) · [Remove stale tokens](jobs.md#remove-stale-tokens) |
