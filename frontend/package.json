@@ -30,10 +30,11 @@
     "react-select": "^5.10.2",
     "react-toastify": "^11.0.5",
     "recharts": "^3.1.0",
-    "web-vitals": "^2.1.4"
+    "web-vitals": "^2.1.4",
+    "glob": "file:scripts/glob-compat"
   },
   "scripts": {
-    "start": "react-scripts start",
+    "start": "node scripts/start.js",
     "build": "react-scripts build",
     "test": "react-scripts test",
     "lint": "eslint src --ext .js",
@@ -43,7 +44,8 @@
     "perf:budgets:update-baseline": "node scripts/checkPerformanceBudgets.js --update-baseline",
     "test:perf-budgets": "node --test scripts/checkPerformanceBudgets.test.js",
     "analyze:bundle-composition": "node scripts/analyzeBundleComposition.js",
-    "test:bundle-composition": "node --test scripts/analyzeBundleComposition.test.js"
+    "test:bundle-composition": "node --test scripts/analyzeBundleComposition.test.js",
+    "test:toolchain": "node --test scripts/toolchain.test.js"
   },
   "eslintConfig": {
     "extends": [
@@ -81,7 +83,9 @@
     "css-what": "8.1.0",
     "sucrase": {
       "glob": "14.0.9"
-    }
+    },
+    "webpack-dev-server": "5.2.7",
+    "glob@7": "$glob"
   },
   "devDependencies": {
     "jest-axe": "^11.0.0"
