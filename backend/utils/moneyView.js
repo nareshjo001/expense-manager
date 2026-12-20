@@ -1,6 +1,7 @@
 "use strict";
 
 // The API half of the minor-units switch.
+const { minorOnlyEnabled } = require("./moneyStorage");
 const { toMinorUnits, readMinor, toRupees } = require("./money");
 
 // Returns the integer-paise equivalent of a rupee value, or null when the value is absent or not finite.
@@ -32,7 +33,15 @@ function withMinorFieldsAll(list, fieldNames) {
   return list.map((item) => withMinorFields(item, fieldNames));
 }
 
+// Restore the existing API shape without adding rupees to persisted documents.
+function moneyResponse(source, fields) {
+  if (!source || !minorOnlyEnabled()) return source;
+  const plain = typeof source.toObject === "function" ? source.toObject() : source;
+  return withMinorFields(plain, fields);
+}
+
 module.exports = {
+  moneyResponse,
   toMinorOrNull,
   withMinorFields,
   withMinorFieldsAll,

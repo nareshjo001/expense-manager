@@ -115,6 +115,15 @@ function validateEnv(env = process.env, { isProduction = env.NODE_ENV === "produ
     });
   }
 
+  if (env.MONEY_MINOR_ONLY_ENABLED !== undefined &&
+      (!["true", "false"].includes(env.MONEY_MINOR_ONLY_ENABLED) ||
+       (env.MONEY_MINOR_ONLY_ENABLED === "true" && env.MONEY_MINOR_DUAL_WRITE_ENABLED === "true"))) {
+    problems.push({
+      name: "MONEY_MINOR_ONLY_ENABLED",
+      why: 'must be "true" or "false" and cannot be enabled alongside dual writing.',
+    });
+  }
+
   if (problems.length) throw new ConfigValidationError(problems);
 
   const disabled = OPTIONAL_CAPABILITIES.filter((c) => !isNonEmpty(env[c.name]));

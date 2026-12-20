@@ -93,7 +93,13 @@ test("unsafe runtime settings fail closed", async () => {
     await request(app).post(path).set(signed()).expect(503);
     Object.assign(process.env, { [key]: previous });
   }
+  process.env.MONEY_MINOR_ONLY_ENABLED = "true";
+  await request(app).post(path).set(signed()).expect(503);
   expect(run).not.toHaveBeenCalled();
+  process.env.MONEY_MINOR_DUAL_WRITE_ENABLED = "false";
+  process.env.ATLAS_RECURRING_START_DATE = "2000-01-01";
+  await request(app).post(path).set(signed()).expect(204);
+  expect(run).toHaveBeenCalledTimes(1);
 });
 
 test("missing, invalid, stale and future signatures cannot start work", async () => {

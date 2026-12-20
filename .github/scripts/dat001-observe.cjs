@@ -5,6 +5,7 @@ const backend = createRequire(require.resolve("../../backend/package.json"));
 const { MongoClient } = backend("mongodb");
 const { nextPayment } = backend("./Services/RecurringServices/upcomingProjection");
 process.env.DOTENV_CONFIG_QUIET = "true";
+const { removalRecorded } = backend("./utils/moneyStorage");
 const { verifyAll, summarize } = backend("./scripts/verifyMoneyMinorFields");
 
 const DAY = 24 * 60 * 60 * 1000;
@@ -17,11 +18,13 @@ async function observe(db, session, now = new Date()) {
       find: (query, opts) => db.collection(name).find(query, { ...opts, ...options })
     })
   };
-  const results = await verifyAll(reader);
+  const minorOnly = await removalRecorded(db, options);
+  const results = await verifyAll(reader, { minorOnly });
   const totals = summarize(results);
   if (!totals.clean || totals.totalChecked === 0) return false;
 
-  // A paise-only row has no rupee value for the verifier to compare.
+  // Before the recorded cutover both fields are required. Afterwards any
+  // returning rupee key fails the same snapshot check.
   for (const result of results) {
     const count = await db.collection(result.collection).countDocuments({}, options);
     if (count !== result.checked) return false;

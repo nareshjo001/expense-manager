@@ -31,6 +31,9 @@ async function checkLegacyMoneyRemovalPreconditions({
 
   // 1. Dual-write must be ON, or new writes are landing with no integer value even while the backfill has covered every old document.
   const dualWriteEnabled = env.MONEY_MINOR_DUAL_WRITE_ENABLED === "true";
+  if (env.MONEY_MINOR_ONLY_ENABLED === "true") {
+    blockers.push("Keep MONEY_MINOR_ONLY_ENABLED off until removal has completed.");
+  }
   evidence.dualWriteEnabled = dualWriteEnabled;
   if (!dualWriteEnabled) {
     blockers.push(
@@ -68,7 +71,11 @@ async function checkLegacyMoneyRemovalPreconditions({
   //    missing their shadow value.
   let summary = null;
   try {
-    summary = summarize(await verifyAll(db));
+    const results = await verifyAll(db);
+    summary = summarize(results);
+    if (results.some(row => row.scanned > row.checked + row.missingMinor)) {
+      blockers.push("Some amounts already lack rupee fields. Review partial conversion before removal.");
+    }
   } catch (err) {
     blockers.push(`Reconciliation could not be run (${err && err.message}). Refusing rather than assuming.`);
   }
@@ -182,8 +189,7 @@ if (require.main === module) {
 
     if (result.safe) {
       console.log(
-        "\nEvery precondition passes. This does NOT mean DAT-001-T07 is done -- the removal " +
-          "migration still has to be written and run. It means running it would not be reckless."
+        "\nPreconditions passed. No fields were removed. Use the separate reviewed cutover procedure."
       );
     } else {
       console.error(`\n${result.blockers.length} blocker(s) -- see above. Removal refused.`);

@@ -1,9 +1,7 @@
-// Js -- DAT-001-T05 Dual-read verification for the rollout ADR-0003 (DAT-001) is midway through: for every document that has BOTH a legacy money field and its *Minor shadow field (backfilled by the 20260903-backfill-money-minor-fields migration, DAT-001-T04), recomputes the shadow value from the legacy value with the same toMinorUnits() rule the application itself uses (DAT-001-T03), and reports any disagreement.
+// DAT-001 reconciliation, before and after the recorded cutover.
 "use strict";
 
-require("dotenv").config();
-const mongoose = require("mongoose");
-const connectDB = require("../config/db");
+const { removalRecorded } = require("../utils/moneyStorage");
 const { toMinorUnits } = require("../utils/money");
 
 // Real MongoDB collection names, not the Mongoose model names: the 'budget' and 'recurringExpenses' models resolve to "budgets" and "recurringexpenses" (Mongoose pluralizes/lowercases; no schema sets an explicit `collection`).
@@ -18,13 +16,14 @@ const FIELD_MAP = [
 const MISMATCH_SAMPLE_LIMIT = 20;
 
 // Compares every document that has both fields set, recomputing the expected minor value from the legacy value rather than trusting whatever the shadow field says.
-async function verifyCollectionField({ db, collection, legacyField, minorField }) {
+async function verifyCollectionField({ db, collection, legacyField, minorField, minorOnly = false }) {
   const coll = db.collection(collection);
   const cursor = coll.find(
     {},
     { projection: { [legacyField]: 1, [minorField]: 1 } }
   );
 
+  let scanned = 0;
   let checked = 0;
   let missingMinor = 0;
   let mismatches = 0;
@@ -32,8 +31,14 @@ async function verifyCollectionField({ db, collection, legacyField, minorField }
 
   // eslint-disable-next-line no-restricted-syntax
   for await (const doc of cursor) {
+    scanned += 1;
     if (!Number.isSafeInteger(doc[minorField])) {
       missingMinor += 1;
+      continue;
+    }
+    if (minorOnly) {
+      checked += 1;
+      if (Object.hasOwn(doc, legacyField)) mismatches += 1;
       continue;
     }
     if (!Object.hasOwn(doc, legacyField)) continue;
@@ -52,15 +57,15 @@ async function verifyCollectionField({ db, collection, legacyField, minorField }
     }
   }
 
-  return { collection, legacyField, minorField, checked, mismatches, missingMinor, mismatchSamples };
+  return { collection, legacyField, minorField, scanned, checked, mismatches, missingMinor, mismatchSamples };
 }
 
-async function verifyAll(db) {
+async function verifyAll(db, { minorOnly = false } = {}) {
   const results = [];
   // eslint-disable-next-line no-restricted-syntax
   for (const spec of FIELD_MAP) {
     // eslint-disable-next-line no-await-in-loop
-    results.push(await verifyCollectionField({ db, ...spec }));
+    results.push(await verifyCollectionField({ db, ...spec, minorOnly }));
   }
   return results;
 }
@@ -72,19 +77,35 @@ function summarize(results) {
   return { totalChecked, totalMismatches, totalMissing, clean: totalMismatches === 0 && totalMissing === 0 };
 }
 
+// Every original row must survive, with safe integer paise and no legacy key.
+async function verifyRemoval(db, before) {
+  const after = await verifyAll(db, { minorOnly: true });
+  const summary = summarize(after);
+  if (!summary.clean || !summary.totalChecked ||
+      after.some((row, i) => row.checked !== row.scanned || (before && row.scanned !== before[i].scanned))) {
+    throw new Error("Paise-only verification failed. Keep writes paused and review the database.");
+  }
+  return summary;
+}
+
 async function main() {
+  require("dotenv").config();
+  const mongoose = require("mongoose");
+  const connectDB = require("../config/db");
   await connectDB();
   const db = mongoose.connection.db;
-  const results = await verifyAll(db);
+  const minorOnly = await removalRecorded(db);
+  const results = await verifyAll(db, { minorOnly });
   const summary = summarize(results);
 
-  console.log(JSON.stringify({ summary, results }, null, 2));
+  if (!summary.totalChecked || results.some(row => row.scanned !== row.checked)) summary.clean = false;
+  console.log(JSON.stringify({ minorOnly, summary, results }, null, 2));
 
   if (!summary.clean) {
     console.error(
       `verifyMoneyMinorFields: NOT clean -- ${summary.totalMismatches} mismatch(es), ` +
-        `${summary.totalMissing} document(s) still missing their shadow field. ` +
-        "Do not proceed with DAT-001-T06 until this is clean across a real rollout window."
+        `${summary.totalMissing} missing or invalid paise values. ` +
+        "Require nonempty, complete coverage in the recorded storage mode."
     );
   }
 
@@ -99,4 +120,4 @@ if (require.main === module) {
   });
 }
 
-module.exports = { FIELD_MAP, verifyCollectionField, verifyAll, summarize };
+module.exports = { FIELD_MAP, verifyCollectionField, verifyAll, verifyRemoval, summarize };

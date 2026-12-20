@@ -1,3 +1,4 @@
+const { moneyResponse } = require('../../utils/moneyView');
 const { RecurringExpenseModel } = require('../../models/RecurringExpense');
 
 const { isRecurringOccurrence } = require('../../utils/recurringOccurrence');
@@ -23,7 +24,8 @@ const annotateRecurringState = async (userId, expenseOrExpenses, ownerIds) => {
         recurringIdSet = new Set(definitions.map((d) => String(d.expenseId)));
     }
 
-    const annotated = list.map((exp) => {
+    const annotated = list.map((item) => {
+        const exp = moneyResponse(item, ['expenseAmount']);
         if (!exp || exp._id === undefined || exp._id === null) return exp;
         const ownsSchedule = recurringIdSet.has(String(exp._id));
         if (isRecurringOccurrence(exp, ownsSchedule)) {

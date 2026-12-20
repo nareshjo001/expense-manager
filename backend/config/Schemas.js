@@ -1,5 +1,6 @@
 const mongoose = require('mongoose');
 const { Schema } = mongoose;
+const { minorOnlyEnabled } = require('../utils/moneyStorage');
 const { attachMoneyMinorSync } = require('../utils/moneyMinorSync');
 const { parseMonthKey } = require('../utils/monthKeyNormalization');
 
@@ -85,8 +86,11 @@ const expenseSchema = new Schema({
     },
     expenseAmountMinor: {
         type: Number,
-        min: 1,
-        validate: Number.isSafeInteger,
+        // CSV credits are signed. Manual entries and recurring charges stay positive.
+        validate(value) {
+            return Number.isSafeInteger(value) &&
+                (value > 0 || (minorOnlyEnabled() && this.id?.startsWith('import:')));
+        },
     },
     expenseDate: {
         type: Date,
@@ -167,8 +171,8 @@ const budgetSchema = new Schema({
     },
     spentMinor: {
         type: Number,
-        min: 0,
-        validate: Number.isSafeInteger,
+        // Imported credits can make a month's net spending negative.
+        validate: value => Number.isSafeInteger(value) && (value >= 0 || minorOnlyEnabled()),
     },
     syncRevision: {
         type: Number,

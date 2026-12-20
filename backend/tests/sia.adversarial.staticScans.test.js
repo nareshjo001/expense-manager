@@ -196,7 +196,7 @@ describe("safeLogger.js call-site scan across every SIA-touched file", () => {
 describe("regression: budget reads remain scoped and free of writes", () => {
   const BUDGET_READ_FILES = ["Controllers/BudgetControllers/fetchBudgets.js", "Controllers/BudgetControllers/getbudgets.js"];
 
-  it("only the DAT-001 budget projection may change in the working tree", () => {
+  it("allows only the DAT-001 projection and response formatting changes to budget reads", () => {
     for (const rel of BUDGET_READ_FILES) {
       let diff;
       try {
@@ -207,15 +207,17 @@ describe("regression: budget reads remain scoped and free of writes", () => {
       } catch (_err) {
         return; // git unavailable -- not a failure, just unverifiable here.
       }
-      if (rel.endsWith("/fetchBudgets.js") && diff.trim()) {
-        const changes = diff.split(/\r?\n/).filter(line => /^[+-](?![+-])/.test(line));
-        expect(changes.map(line => line.replace(/\s/g, ""))).toEqual([
-          "-{month:1,budget:1,spent:1,_id:0}",
-          "+{month:1,budget:1,spent:1,budgetMinor:1,spentMinor:1,_id:0}",
-        ]);
-      } else {
-        expect(diff.trim()).toBe("");
-      }
+      if (!diff.trim()) continue;
+      const changes = diff.split(/\r?\n/).filter(line => /^[+-](?![+-])/.test(line));
+      const expected = rel.endsWith("/fetchBudgets.js") ? [
+        "-{month:1,budget:1,spent:1,_id:0}",
+        "+{month:1,budget:1,spent:1,budgetMinor:1,spentMinor:1,_id:0}",
+      ] : [
+        "+const{moneyResponse}=require('../../utils/moneyView');",
+        "-data:budgets,",
+        "+data:budgets.map(b=>moneyResponse(b,['budget','spent'])),",
+      ];
+      expect(changes.map(line => line.replace(/\s/g, ""))).toEqual(expected);
     }
   });
 
@@ -223,7 +225,10 @@ describe("regression: budget reads remain scoped and free of writes", () => {
     for (const rel of BUDGET_READ_FILES) {
       const source = fs.readFileSync(path.join(BACKEND_ROOT, rel), "utf8");
       expect(source).not.toMatch(/\.(create|updateOne|updateMany|findOneAndUpdate|findOneAndDelete|deleteOne|deleteMany|insertMany)\s*\(/);
-      // `.save()` on a fetched document is the one legitimate mutation verb
+      // Assert the actual user scope even in a clean CI checkout with no diff.
+      const user = rel.endsWith("/fetchBudgets.js") ? "userId" : "userId:user._id";
+      expect(source.replace(/\s/g, "")).toContain("BudgetModel.find({" + user + "}");
+      expect(source.match(/BudgetModel\.find\s*\(/g)).toHaveLength(1);
       expect(source).not.toMatch(/\.save\s*\(/);
     }
   });

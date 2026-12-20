@@ -1,12 +1,9 @@
 # ADR-0009: Vision-model OCR fallback (OCR-006-T01..T05)
 
-**Status: PROPOSED.** This ADR recommends **not building** the
-vision-model OCR fallback at this time, and records the specific evidence
-behind that call plus the conditions that would change it. Per
-[OCR-006-T03](../ocr/OCR-006-T03-provider-privacy-review.md), a new
-third-party data flow needs an ADR the project owner accepts before any
-receipt image can be sent externally; this document is that ADR, proposing
-that the answer stay no, for now.
+**Deferred by the project owner on 20 December 2026.** The research is complete.
+Keep the current local receipt scanner. This decision authorizes no external
+receipt processing. Revisit only under the criteria below, with a separate
+privacy review and explicit approval before any new third-party data flow.
 
 ## Decision
 
