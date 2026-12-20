@@ -346,7 +346,7 @@ expense-manager/
 │       └── Model validation and activation
 │
 ├── docs/
-│   ├── Architecture documentation
+│   ├── Operations and recovery guides
 │   ├── API workflow guides
 │   └── Architecture decision records
 │
@@ -360,7 +360,7 @@ expense-manager/
 | `frontend/` | User interface and client state | React 19, TanStack Query v5, Recharts, Material UI | [Frontend README](frontend/README.md) |
 | `backend/` | Core financial API and orchestration | Node.js, Express 4, Mongoose, Redis, Tesseract.js | [Backend README](backend/README.md) |
 | `ml-service/` | Category inference and model lifecycle | Python, FastAPI, Scikit-Learn, Pandas | [ML Service README](ml-service/README.md) |
-| `docs/` | Architecture and API workflow documentation | Markdown, SVG diagrams, ADRs | [Documentation Index](docs/api-workflows/README.md) |
+| `docs/` | API guides, operations and design decisions | Markdown | [Documentation index](docs/README.md) |
 
 ---
 
@@ -691,7 +691,8 @@ Explore the individual engineering guides and live architecture specifications f
 
 ## API & Architecture Documentation
 
-- [API Workflows & Decision Records](docs/api-workflows/README.md)
+- [API and workflow guides](docs/api-workflows/README.md)
+- [Runbooks, testing and design decisions](docs/README.md)
 
 ---
 

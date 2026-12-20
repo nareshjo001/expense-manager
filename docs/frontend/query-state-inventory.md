@@ -1,5 +1,7 @@
 # FE-001-T01: query-consuming screen inventory
 
+> Historical snapshot. Use this to understand the original review. Check current code and tests before treating a gap or count as current.
+
 Every frontend screen/component that owns a TanStack Query call (`useQuery`
 or `useInfiniteQuery`, directly or via a derived hook), and its current
 loading/error/empty state coverage as of 2026-09-03 (updated for FE-001-T08,

@@ -1,5 +1,7 @@
 # ANL-001 T04-T07: Migrating chart insights to backend-authoritative data
 
+> Historical snapshot. Use this to understand the original review. Check current code and tests before treating a gap or count as current.
+
 Covers the migration of the frontend's client-side insight computations
 (`frontend/src/insights-engine/**`) to the backend-computed `report.insights`
 object (ANL-001-T01-T03, `backend/analytics/analyzers/*Analyzer.js` via

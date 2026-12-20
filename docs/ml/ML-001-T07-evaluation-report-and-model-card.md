@@ -68,7 +68,7 @@ What the reviewer should look for once they exist:
 - **The top-1 → top-3 gap sizes the "did you mean…?" opportunity.** A
   large gap means the right answer is usually the second or third guess,
   which is what makes a suggestion list worth building — and what
-  [ML-003](../../workflow/features/P1/ML-003-prediction-confidence-and-abstention-ux.md)
+  [ML-003 coverage thresholds](ML-003-T02-coverage-quality-thresholds.md)
   needs before it can set abstention thresholds.
 - **Macro top-k against overall top-k, for the same reason macro-F1
   exists.** Transport and Travel are this model's weak classes (§3); if
@@ -174,7 +174,7 @@ The two skips are expected and correct for a first/manual run with no
 prior activated model recorded against this `ML_MODEL_ROOT` — in a real
 retrain against the live model history, both would run for real. Gates
 passing is necessary but not sufficient for promotion — see
-[ML-001-T06 §2](ML-001-T06-promotion-and-rollback.md#2-what-to-check-before-calling-approve)
+[ML-001-T06 §2](ML-001-T06-promotion-and-rollback.md#2-what-a-human-should-review-before-calling-approve)
 for what else a human should look at (this report is that "what else").
 
 ## 6. Reproducing this report

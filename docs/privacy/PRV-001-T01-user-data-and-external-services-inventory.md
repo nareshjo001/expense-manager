@@ -1,5 +1,7 @@
 # PRV-001-T01: User-linked collections and external data inventory
 
+> Historical inventory. Check current models, retention jobs and [backup coverage](../../backend/scripts/backup/collections.js) before using these counts for a deletion or recovery review.
+
 Inventories every MongoDB collection that holds user-linked data and every
 external service this codebase sends user data to, so PRV-001-T02 (define
 immediate vs. delayed deletion policy) has a concrete, verified list to

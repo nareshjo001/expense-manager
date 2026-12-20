@@ -1,5 +1,7 @@
 # DAT-002-T01: Schema and index inventory
 
+> Historical inventory. Check current models, retention jobs and [backup coverage](../../backend/scripts/backup/collections.js) before using these counts for a deletion or recovery review.
+
 Inventories every Mongoose schema, its real MongoDB collection name, every
 field it declares, and every index it declares (schema-level or migration
 -level), so DAT-002-T02 (canonical email/month representations) and

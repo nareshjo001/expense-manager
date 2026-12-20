@@ -1,6 +1,8 @@
 # TST-001-T01: Risk-to-test coverage matrix
 
-Maps the risk areas named in [TST-001](../../workflow/features/P0/TST-001-critical-path-test-expansion.md)'s
+> Historical snapshot. Use this to understand the original review. Check current code and tests before treating a gap or count as current.
+
+Maps the risk areas named in TST-001's
 problem statement against what the test suites (`backend/tests`,
 `frontend/src/**/*.test.js`, `ml-service/tests`) and CI
 (`.github/workflows/ci.yml`) actually exercise today, so the remaining

@@ -1,5 +1,7 @@
 # DAT-001-T02: Amount field and arithmetic-path inventory
 
+> Historical inventory of the starting implementation. For current checks and removal prerequisites, see the [migration guide](DAT-001-T06-cutover-runbook.md).
+
 Inventories every monetary field in the schema and every place the
 codebase does arithmetic on money, so DAT-001-T03 (central money
 parsing/formatting helpers) targets real call sites instead of guessing,
