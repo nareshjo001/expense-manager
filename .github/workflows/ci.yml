@@ -97,6 +97,8 @@ jobs:
       # rule sits at error vs warn.
       - name: Lint
         run: npm run lint:ci
+      - name: Test backup age monitor with mock metadata
+        run: node --test ../.github/scripts/backup-freshness.test.cjs
       - run: npm test
 
   backend-integration:
