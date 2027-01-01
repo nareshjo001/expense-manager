@@ -121,14 +121,26 @@ schedule. See the next section.
 
 ## Production backup pipeline (BUG-006)
 
-Three runs per day leave room for scheduling delays. Only verified archives
-are uploaded. A separate `backup-freshness.yml` check runs every two hours
-at minute 47 using read-only Actions metadata. It fails if no recent nonempty,
-unexpired production artifact is visible, the API is unavailable or the latest
-upload is at least 18 hours old. At 24 hours it reports the recovery target
-has been reached. Monitor failed Actions runs and enable workflow notifications.
-Check the failed run, correct the cause and start a manual production backup
-if authorized. Confirm the new upload and rerun the age check.
+The production workflow schedules three runs a day to allow for delays.
+Only verified archives are uploaded. Every two hours at minute 47 UTC,
+`backup-freshness.yml` reads GitHub Actions metadata for the ten most recent
+successful production runs on the default branch. It compares upload times
+across those runs and logs the selected run ID, upload time and age. Each
+archive must match its run's backup name, be nonempty and unexpired, and
+have a valid upload time that is not in the future.
+
+A partial listing can confirm a recent backup if a qualifying upload is
+visible. If no such upload is visible, the latest is at least 18 hours old
+or the runs request fails, the monitor waits 30 seconds and reads the runs
+and artifacts again. Only a failed second check raises an alert. At 24 hours the
+alert reports that the recovery target has been reached. The monitor never
+starts a backup. Compare the logged run and timestamp with the production
+uploads before taking action. If the backup is overdue, correct the cause,
+start a manual production backup if authorized, confirm the new upload and
+rerun the age check.
+
+Run the offline tests from the repository root with
+`node --test .github/scripts/backup-freshness.test.cjs`.
 
 Both workflows depend on GitHub Actions scheduling. An independent external
 monitor is needed to detect an outage of Actions itself. The schedule increases
